@@ -114,6 +114,19 @@ def gpu_tests(binary, root, allow_skip):
     damaged.write_bytes(gzip.compress(record("good", a).encode())[:-6])
     result = run(binary, damaged, panel, failure_out)
     check(result.returncode != 0 and not list(failure_out.iterdir()), "damaged gzip accepted")
+    # The same damage where every record still decodes: only the missing
+    # trailer, or the cut second member, tells. Larger than one read buffer.
+    whole = gzip.compress("".join(record(f"g{i}", a + b) for i in range(2000)).encode())
+    for name, content in [("trailer", whole[:-8]), ("member", whole + whole[:-1]),
+                          ("middle", whole + whole[:len(whole) // 2])]:
+        damaged.write_bytes(content)
+        result = run(binary, damaged, panel, failure_out, "--batch-size", "64")
+        check(result.returncode != 0 and "Reading" in result.stderr, f"damaged gzip ({name}): {result.stderr}")
+        check(not list(failure_out.iterdir()), f"partial output after damaged gzip ({name})")
+        report = root / "damaged.json"
+        result = subprocess.run([binary, "--nanopore", "--tag", "--cpu", "--input", damaged, "--barcodes", panel,
+                                 "--summary", report], capture_output=True, text=True)
+        check(result.returncode != 0 and not report.exists(), f"damaged gzip tagged ({name})")
     existing = failure_out / "b.fastq"
     existing.write_text("keep")
     result = run(binary, single, panel, failure_out)

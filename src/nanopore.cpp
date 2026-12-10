@@ -142,11 +142,14 @@ private:
         while (true) {
             if (pos_ == count_) {
                 const int n = gzread(file_, buffer_.data(), buffer_.size());
-                if (n <= 0) {
-                    int err;
-                    const char* message = gzerror(file_, &err);
-                    if (n < 0 || (err != Z_OK && err != Z_STREAM_END))
-                        throw std::runtime_error("Reading " + path_ + ": " + message);
+                // zlib flags a truncated gzip stream on the read that returns its
+                // last decodable bytes. zlib 1.2 repeats the error at end of
+                // file; zlib 1.3 clears it on the next call. Check every read.
+                int err;
+                const char* message = gzerror(file_, &err);
+                if (n < 0 || (err != Z_OK && err != Z_STREAM_END))
+                    throw std::runtime_error("Reading " + path_ + ": " + message);
+                if (n == 0) {
                     if (s.empty()) return false;
                     break;
                 }
