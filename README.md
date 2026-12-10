@@ -107,9 +107,10 @@ run on the GPU. Called reads stream into the barcode matcher in input order.
 
 `--call-batch N` sets how many signal windows are called together (default
 512). The environment variable `CUDA_DEMUX_CALL_BATCH` does the same. A
-smaller batch needs less GPU memory and takes longer. The network runs in
-half precision, so another batch size can change the last place of some
-scores and, rarely, a base.
+smaller batch needs less GPU memory and takes longer. If the GPU runs out of
+memory, the caller halves the batch, says so on stderr and continues. The
+network runs in half precision, so another batch size can change the last
+place of some scores and, with them, a few bases in a hundred thousand.
 
 Each FASTQ record carries the POD5 read UUID, run ID, channel and model.
 Quality characters estimate substitution confidence conditional on a base

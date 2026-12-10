@@ -251,6 +251,14 @@ def call_batch(batch, net, device, config):
     return [fastq_strings(*call) for call in decode(scores, lengths, begin, end)]
 
 
+def out_of_memory(exc):
+    # PyTorch on Jetson has no NVML: its out-of-memory report fails there with
+    # an "NVML_SUCCESS == r" assertion in place of OutOfMemoryError.
+    text = str(exc)
+    return (isinstance(exc, getattr(torch.cuda, "OutOfMemoryError", ()))
+            or "out of memory" in text.lower() or "NVML_SUCCESS" in text)
+
+
 def batch_limit():
     text = os.environ.get("CUDA_DEMUX_CALL_BATCH", str(DEFAULT_BATCH))
     if not text.isdigit() or int(text) < 1:
@@ -284,10 +292,26 @@ def main(path, model, device_number):
     queue, batch = deque(), []  # reads awaiting windows, in input order; windows awaiting the GPU
 
     def drain(final=False):
-        nonlocal reads, skipped, batch
+        nonlocal reads, skipped, batch, limit
         while len(batch) >= limit or (final and batch):
-            head, batch = batch[:limit], batch[limit:]
-            for (record, slot, *_), call in zip(head, call_batch([w[2:] for w in head], net, device, config)):
+            head = batch[:limit]
+            try:
+                calls = call_batch([w[2:] for w in head], net, device, config)
+            except RuntimeError as exc:
+                if not out_of_memory(exc):
+                    raise
+                calls = None
+            if calls is None:  # retried outside the handler, which keeps the failed tensors alive
+                if len(head) == 1:
+                    raise RuntimeError("GPU out of memory while calling a single signal window; "
+                                       "free GPU memory or select another --device")
+                limit = len(head) // 2
+                torch.cuda.empty_cache()
+                print(f"POD5 basecaller: GPU out of memory with {len(head)} windows per batch; "
+                      f"continuing with CUDA_DEMUX_CALL_BATCH={limit}", file=sys.stderr)
+                continue
+            batch = batch[len(head):]
+            for (record, slot, *_), call in zip(head, calls):
                 record[1][slot] = call
         while queue and all(part is not None for part in queue[0][1]):
             header, parts = queue.popleft()
