@@ -72,7 +72,7 @@ exercises both failure modes and checks that partial output is cleaned up.
 - 5 kHz accuracy rests on one 300-base comparison with a fast-model call. Add a 5 kHz reference comparison
   against a known sequence.
 - Nothing checks quality values. Add a check of predicted against observed error on the reference reads.
-- Register `tests/check_pod5_decode.py` (CPU only, a few seconds, no model files) in CTest so CI runs it.
+- CTest now runs the CPU decoder regression in CI with NumPy and CPU PyTorch.
 
 ## 6. Quality values
 

@@ -196,6 +196,9 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME nanopore-input-validation COMMAND ${Python3_EXECUTABLE}
                  ${PROJECT_SOURCE_DIR}/tests/test_nanopore.py $<TARGET_FILE:cuda-demux> --validate)
+        add_test(NAME pod5-decode-cpu COMMAND ${Python3_EXECUTABLE}
+                 ${PROJECT_SOURCE_DIR}/tests/check_pod5_decode.py --allow-missing-deps)
+        set_tests_properties(pod5-decode-cpu PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_NUM_THREADS=2")
         add_test(NAME nanopore-gpu COMMAND ${Python3_EXECUTABLE}
                  ${PROJECT_SOURCE_DIR}/tests/test_nanopore.py $<TARGET_FILE:cuda-demux> --allow-no-gpu)
         set_tests_properties(nanopore-gpu PROPERTIES SKIP_RETURN_CODE 77)

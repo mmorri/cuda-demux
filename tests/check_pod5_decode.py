@@ -12,7 +12,14 @@ Runs on the CPU in a few seconds. Pass --device cuda:0 to repeat it on a GPU.
 import argparse
 import importlib.util
 import math
+import sys
 from pathlib import Path
+
+if "--allow-missing-deps" in sys.argv:
+    missing = [name for name in ("numpy", "torch") if importlib.util.find_spec(name) is None]
+    if missing:
+        print("Skipping POD5 decoder test. Missing " + ", ".join(missing))
+        sys.exit(77)
 
 import numpy as np
 import torch
@@ -152,6 +159,7 @@ def check_quality():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--allow-missing-deps", action="store_true", help="skip if NumPy or PyTorch is absent")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--ptx", type=Path, help="test the compiled CUDA traceback from the build")
     args = parser.parse_args()

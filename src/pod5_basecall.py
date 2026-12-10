@@ -25,16 +25,10 @@ from pathlib import Path
 
 try:
     import numpy as np
-    import pod5
-    from pod5.api_utils import Pod5ApiException
     import torch
     from torch import nn
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10 on JetPack 6
-        import tomli as tomllib
 except ImportError as exc:
-    sys.exit(f"POD5 calling requires pod5, CUDA-enabled PyTorch and a TOML reader: {exc}")
+    sys.exit(f"POD5 calling requires NumPy and CUDA-enabled PyTorch: {exc}")
 
 
 MODEL_RATES = {
@@ -105,6 +99,11 @@ def build_encoder(config):
 
 
 def load_model(path, device):
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 on JetPack 6
+        import tomli as tomllib
+
     with open(path, "rb") as file:
         digest = hashlib.sha256()
         for block in iter(lambda: file.read(1 << 20), b""):
@@ -372,6 +371,9 @@ def input_problem(location, exc, strict):
 
 
 def signal_reads(files, rate, strict):
+    import pod5
+    from pod5.api_utils import Pod5ApiException
+
     # Recover only at POD5 read boundaries. Chemistry mismatches raise
     # Pod5InputError, and inference and output run outside this generator.
     bad_files = bad_reads = 0

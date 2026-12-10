@@ -196,8 +196,9 @@ batched windows, against 52 s with one window per network pass, start-up
 included. Throughput and memory use on full runs still need measurement. The
 FASTQ-only regression test is `python3 tests/test_nanopore.py ./build-orin/cuda-demux`.
 
-`python3 tests/check_pod5_decode.py` checks the batched encoder and traceback
-against one-window references on synthetic input. To exercise the compiled kernel,
+CTest runs `pod5-decode-cpu` when its Python interpreter has NumPy and PyTorch.
+It checks the batched encoder and traceback against one-window references on
+synthetic input. Run it directly with `python3 tests/check_pod5_decode.py`. To exercise the compiled kernel,
 run `python3 tests/check_pod5_decode.py --device cuda:0 --ptx build-orin/generated/pod5_traceback.ptx`.
 The executable includes the PTX and loads it through the CUDA driver at runtime.
 

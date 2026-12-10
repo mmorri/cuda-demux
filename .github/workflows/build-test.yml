@@ -26,7 +26,10 @@ jobs:
           zlib1g-dev \
           libomp-dev \
           file \
-          git
+          git \
+          python3-numpy \
+          python3-pip
+        python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu'
 
     - name: Configure CMake
       run: |
