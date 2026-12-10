@@ -23,19 +23,21 @@ void print_usage() {
                  "  [--verbose]\n"
                  "       cuda-demux --nanopore --input <POD5, FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
-                 "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose]\n"
+                 "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose] [--timing]\n"
                  "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
                  "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n"
                  "       cuda-demux --nanopore --tag --input <FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  [--summary <JSON>] [--tag-reads <TSV>] [--forward-only] [--min-length N]\n"
-                 "                  [--barcode-edits N] [--device N] [--batch-size N] [--verbose]\n"
+                 "                  [--cpu] [--barcode-edits N] [--device N] [--batch-size N] [--verbose] [--timing]\n"
                  "  --tag              report every barcode found on each read (several per read allowed);\n"
                  "                     reads are counted, not rewritten. A FASTA header may carry window=N\n"
                  "                     (1-150) to limit that barcode's search to the first and last N bases\n"
                  "  --summary <JSON>   write the tagging counts to this file\n"
                  "  --tag-reads <TSV>  write one row per barcode hit (reads without a hit are not listed)\n"
                  "  --forward-only     with --tag, search the barcodes as given, not their reverse complements\n"
-                 "  --min-length N     with --tag, count reads shorter than N bases as skipped\n";
+                 "  --min-length N     with --tag, count reads shorter than N bases as skipped\n"
+                 "  --cpu              with --tag, match on the host with OpenMP threads instead of the GPU\n"
+                 "  --timing           with --nanopore, print wall seconds per phase to stderr\n";
 }
 
 int number(const std::string& value, const char* name, int low, int high) {
@@ -65,7 +67,7 @@ int main(int argc, char* argv[]) {
         std::string samplesheet;
         std::string barcodes, opt_edits, model;
         std::string summary, tag_reads, opt_min_length;
-        bool nanopore = false, tag = false, forward_only = false;
+        bool nanopore = false, tag = false, forward_only = false, cpu = false;
         std::string output_folder;
         bool gzip_output = false;
         std::string opt_gzip_level = "1";
@@ -84,6 +86,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--summary" && has_value) { summary = argv[++i]; }
             else if (arg == "--tag-reads" && has_value) { tag_reads = argv[++i]; }
             else if (arg == "--forward-only") { forward_only = true; }
+            else if (arg == "--cpu") { cpu = true; }
             else if (arg == "--min-length" && has_value) { opt_min_length = argv[++i]; }
             else if (arg == "--barcodes" && has_value) { barcodes = argv[++i]; }
             else if (arg == "--barcode-edits" && has_value) { opt_edits = argv[++i]; }
@@ -97,6 +100,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--device" && has_value) { opt_device = argv[++i]; }
             else if (arg == "--no-adaptive-probe") { /* accepted for compatibility; no effect */ }
             else if (arg == "--verbose") { setenv("CUDA_DEMUX_VERBOSE", "1", 1); }
+            else if (arg == "--timing") { setenv("CUDA_DEMUX_TIMING", "1", 1); }
             else if (arg == "--help" || arg == "-h") { print_usage(); return 0; }
             else {
                 std::cerr << "Unknown or incomplete argument: " << arg << "\n";
@@ -108,8 +112,9 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
         if (!nanopore && (!barcodes.empty() || !opt_edits.empty() || !model.empty()))
             throw std::runtime_error("--barcodes, --barcode-edits and --model require --nanopore");
-        if (!tag && (!summary.empty() || !tag_reads.empty() || forward_only || !opt_min_length.empty()))
-            throw std::runtime_error("--summary, --tag-reads, --forward-only and --min-length require --nanopore --tag");
+        if (!tag && (!summary.empty() || !tag_reads.empty() || forward_only || cpu || !opt_min_length.empty()))
+            throw std::runtime_error("--summary, --tag-reads, --forward-only, --min-length and --cpu "
+                                     "require --nanopore --tag");
         if (tag) {
             if (!nanopore) throw std::runtime_error("--tag requires --nanopore");
             if (!output_folder.empty() || gzip_output || !model.empty())
@@ -128,11 +133,14 @@ int main(int argc, char* argv[]) {
             options.summary = summary;
             options.reads_table = tag_reads;
             options.max_edits = opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4);
-            options.batch_size = env_number("CUDA_DEMUX_BATCH_SIZE", 512, 1, 65535);
+            // Only the read ends are held, so a batch can be large: fewer kernel
+            // launches and thread hand-offs than the demultiplexing default.
+            options.batch_size = env_number("CUDA_DEMUX_BATCH_SIZE", 65535, 1, 65535);
             options.device = env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max());
             options.min_length = opt_min_length.empty() ? 0
                 : number(opt_min_length, "--min-length", 0, std::numeric_limits<int>::max());
             options.forward_only = forward_only;
+            options.cpu = cpu;
             options.verbose = verbose && verbose[0] && verbose[0] != '0';
             tag_nanopore(options);
             return 0;
@@ -151,7 +159,7 @@ int main(int argc, char* argv[]) {
             demux_nanopore(input_folder, barcodes, output_folder, gzip_output,
                            number(opt_gzip_level, "--gzip-level", 1, 9),
                            opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4),
-                           env_number("CUDA_DEMUX_BATCH_SIZE", 512, 1, 65535),
+                           env_number("CUDA_DEMUX_BATCH_SIZE", 4096, 1, 65535),
                            env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max()),
                            verbose && verbose[0] && verbose[0] != '0', model);
             return 0;

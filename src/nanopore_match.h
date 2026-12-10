@@ -30,7 +30,9 @@ constexpr int tag_slots = 4;
 constexpr unsigned char no_match = 255;
 
 struct TagSlot {
-    unsigned char edits;  // best edit distance in this window, no_match if not searched
+    // Best edit distance in this window when it is within the run's limit;
+    // otherwise some value above the limit, no_match if not searched.
+    unsigned char edits;
     unsigned char end;    // 1-based window offset of the last base of the leftmost best match
 };
 
@@ -91,11 +93,38 @@ NANOPORE_HOST_DEVICE inline int distance(const char* text, int n, const uint64_t
     return best;
 }
 
+// Prefilter. A barcode within max_edits of some substring of the text leaves
+// at least one of max_edits + 1 consecutive pieces of the barcode unchanged in
+// it (pigeonhole). A Shift-And scan for the pieces costs a fraction of the
+// recurrence above and rules out most texts that hold no match.
+NANOPORE_HOST_DEVICE inline bool may_match(const char* text, int n, const uint64_t* masks,
+                                           int length, int max_edits) {
+    const int pieces = max_edits + 1;
+    uint64_t starts = 0, ends = 0;
+    for (int p = 0; p < pieces; ++p) {
+        starts |= uint64_t{1} << (p * length / pieces);
+        ends |= uint64_t{1} << ((p + 1) * length / pieces - 1);
+    }
+    uint64_t state = 0, seen = 0;
+    for (int i = 0; i < n; ++i) {
+        state = ((state << 1) | starts) & masks[base_index(text[i])];
+        seen |= state;
+    }
+    return (seen & ends) != 0;
+}
+
+// distance() when it can be within max_edits; otherwise the barcode length,
+// which is above max_edits for every accepted panel.
+NANOPORE_HOST_DEVICE inline int bounded_distance(const char* text, int n, const uint64_t* masks,
+                                                 int length, int max_edits, int* end = nullptr) {
+    return may_match(text, n, masks, length, max_edits) ? distance(text, n, masks, length, end) : length;
+}
+
 // One tagging slot. The front window is the first min(read, window) bases and
 // the rear window the last ones; a read that fits in the window is searched
 // once, as the front.
-NANOPORE_HOST_DEVICE inline TagSlot tag_slot(const ReadEnds& read, const Barcode& barcode,
-                                             int window, int slot, bool forward_only) {
+NANOPORE_HOST_DEVICE inline TagSlot tag_slot(const ReadEnds& read, const Barcode& barcode, int window,
+                                             int slot, bool forward_only, int max_edits) {
     TagSlot out{no_match, 0};
     const bool reverse = slot & 1, rear = slot & 2;
     if (reverse && forward_only) return out;
@@ -107,7 +136,8 @@ NANOPORE_HOST_DEVICE inline TagSlot tag_slot(const ReadEnds& read, const Barcode
         else return out;
     }
     int end = 0;
-    const int edits = distance(text, n, reverse ? barcode.reverse : barcode.forward, barcode.length, &end);
+    const int edits = bounded_distance(text, n, reverse ? barcode.reverse : barcode.forward,
+                                       barcode.length, max_edits, &end);
     out.edits = static_cast<unsigned char>(edits);
     out.end = static_cast<unsigned char>(end);
     return out;
@@ -122,7 +152,14 @@ public:
     // Returns the zero-based barcode index, or -1 for an unclassified read.
     std::vector<int> classify(const std::vector<ReadEnds>& ends, int max_edits);
     // Fills ends.size() * barcodes * tag_slots results, read by read.
-    void tag(const std::vector<ReadEnds>& ends, bool forward_only, std::vector<TagSlot>& slots);
+    void tag(const std::vector<ReadEnds>& ends, bool forward_only, int max_edits,
+             std::vector<TagSlot>& slots);
+
+    // Wall seconds per GPU phase. Timing waits for each kernel to finish, so
+    // that it is not charged to the copy that follows; off by default.
+    struct Times { double copy_in = 0, kernel = 0, copy_out = 0; };
+    void set_timing(bool on);
+    const Times& times() const;
 
 private:
     struct Buffers;

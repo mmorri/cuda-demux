@@ -241,6 +241,12 @@ static void test_nanopore_distance() {
         expected = plain_distance(text, reverse, expected_end);
         CHECK(nanopore::distance(text.data(), n, masks.reverse, length, &end) == expected);
         CHECK(end == expected_end);
+        // The prefilter may only rule out texts without a match in the limit.
+        for (int limit = 0; limit <= 4 && limit < length; ++limit) {
+            const int bounded = nanopore::bounded_distance(text.data(), n, masks.reverse, length, limit, &end);
+            if (expected <= limit) CHECK(bounded == expected && end == expected_end);
+            else CHECK(bounded > limit);
+        }
     }
 }
 
@@ -257,20 +263,20 @@ static void test_nanopore_tag_slot() {
         return e;
     };
     auto slot = [&](const std::string& read, int window, int index, bool forward_only = false) {
-        return nanopore::tag_slot(ends_of(read), masks, window, index, forward_only);
+        return nanopore::tag_slot(ends_of(read), masks, window, index, forward_only, 2);
     };
     const std::string spacer(300, 'N');
     // Front, forward, exact: ends at base 3 + 24.
     nanopore::TagSlot hit = slot("NNN" + barcode + spacer, 150, 0);
     CHECK(hit.edits == 0 && hit.end == 27);
-    CHECK(slot("NNN" + barcode + spacer, 150, 2).edits == barcode.size());  // absent from the rear
+    CHECK(slot("NNN" + barcode + spacer, 150, 2).edits > 2);  // absent from the rear
     // Rear, reverse complement, exact: the last base of the rear window.
     hit = slot(spacer + SampleInfo::reverseComplement(barcode), 150, 3);
     CHECK(hit.edits == 0 && hit.end == 150);
     CHECK(slot(spacer + SampleInfo::reverseComplement(barcode), 150, 3, true).edits == nanopore::no_match);
     // A narrower window: a barcode starting at base 111 is outside the first 100 bases.
     CHECK(slot(std::string(110, 'N') + barcode + spacer, 150, 0).edits == 0);
-    CHECK(slot(std::string(110, 'N') + barcode + spacer, 100, 0).edits > 4);
+    CHECK(slot(std::string(110, 'N') + barcode + spacer, 100, 0).edits > 2);
     hit = slot(spacer + barcode + std::string(10, 'N'), 100, 2);
     CHECK(hit.edits == 0 && hit.end == 90);
     // A read that fits in the window is searched once, as the front.
@@ -278,7 +284,7 @@ static void test_nanopore_tag_slot() {
     CHECK(slot("NN" + barcode, 150, 2).edits == nanopore::no_match);
     // A short read longer than the window: the rear window is its last bases.
     const std::string shorter = std::string(100, 'N') + barcode;  // 124 bases
-    CHECK(slot(shorter, 100, 0).edits > 4);
+    CHECK(slot(shorter, 100, 0).edits > 2);
     hit = slot(shorter, 100, 2);
     CHECK(hit.edits == 0 && hit.end == 100);
     // One deletion.

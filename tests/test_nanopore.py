@@ -184,19 +184,27 @@ def tag_tests(binary, root):
     # Existing reports are kept, and a failed run leaves none behind.
     result = tag("--summary", summary)
     check(result.returncode != 0 and json.loads(summary.read_text()) == report, "summary overwritten")
-    for options, text in [(("--barcode-edits", "0"), table(edits=0)),
+    # Every variant on the GPU and with the host matcher, which must agree.
+    for options, text in [((), table()),
+                          (("--barcode-edits", "0"), table(edits=0)),
+                          (("--barcode-edits", "4", "--batch-size", "2"), table(edits=4)),
                           (("--forward-only",), table(forward_only=True)),
                           (("--min-length", "150"), table(min_length=150))]:
-        rows.unlink()
-        result = tag("--tag-reads", rows, *options)
-        check(result.returncode == 0 and rows.read_text() == text, f"{options}: {result.stderr}")
+        outputs = []
+        for matcher in [(), ("--cpu",)]:
+            rows.unlink()
+            result = tag("--tag-reads", rows, "--timing", *options, *matcher)
+            check(result.returncode == 0 and rows.read_text() == text, f"{options} {matcher}: {result.stderr}")
+            check(result.stderr.count("Timing (s):") == 2, result.stderr)
+            outputs.append(result.stdout)
+        check(outputs[0] == outputs[1], f"{options}: host and GPU counts differ")
     check("skipped (shorter than 150): 3" in result.stdout, result.stdout)
 
     # The default mode still assigns one barcode per read: the reads carrying
     # two different barcodes stay unclassified there.
     out = root / "tag_demux"
-    result = run(binary, reads, panel, out)
-    check(result.returncode == 0, result.stderr)
+    result = run(binary, reads, panel, out, "--timing")
+    check(result.returncode == 0 and result.stderr.count("Timing (s):") == 2, result.stderr)
     unclassified = (out / "unclassified.fastq").read_text()
     check("@both " in unclassified and "@near " in unclassified, "two barcodes assigned by default mode")
     check("@outside " in (out / "short.fastq").read_text(), "window= applied outside --tag")

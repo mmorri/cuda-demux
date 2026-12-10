@@ -132,7 +132,7 @@ For untrimmed four-line FASTQ, use the same barcode FASTA and omit `--model`.
   header (including read ID and metadata), sequence, separator, and qualities
   are preserved in input order within each file. Select a fresh output path
   for each run. Existing FASTQ files with the same names are protected.
-- Barcode matching batches default to 512 reads with an 8 MiB FASTQ data budget. A read larger
+- Barcode matching batches default to 4096 reads with an 8 MiB FASTQ data budget. A read larger
   than the budget is processed individually. Only the end windows are sent
   to the GPU. Use `--batch-size N` and `--device N` to select the read cap
   and CUDA device.
@@ -173,8 +173,19 @@ on every read. Reads are counted and stay in the input; no FASTQ is written.
   orientation, edit distance and `match_end`, the 1-based read position of the
   last base of the leftmost best match in that window. Reads without a hit are
   not listed. Rows follow input order, then panel order.
+- `--cpu` runs the same search on host threads (OpenMP, `OMP_NUM_THREADS`)
+  and needs no CUDA device. Hits and counts equal the GPU's.
+- Tagging batches default to 65535 reads (`--batch-size`), since only the read
+  ends are held in memory.
 - Existing report files are protected, as FASTQ outputs are. POD5 input is not
   supported in this mode.
+
+Both Nanopore modes accept `--timing`, which prints the wall seconds spent
+reading, matching and writing to standard error. Before the edit-distance
+recurrence runs on a window, a cheaper exact scan checks whether any of
+`--barcode-edits` + 1 consecutive pieces of the barcode occurs there; a match
+within the limit must contain one. Windows without one are skipped, which
+changes no assignment.
 
 ### Reference validation
 

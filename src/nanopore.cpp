@@ -7,7 +7,9 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <omp.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -189,6 +192,9 @@ public:
             ::close(fd);
             throw std::runtime_error("Cannot initialize FASTQ output: " + path_.string());
         }
+        // Uncompressed output passes through zlib's buffer unchanged. Its 8 KiB
+        // default costs one write() per few records.
+        if (mode.find('T') != std::string::npos) gzbuffer(file_, 1u << 18);
     }
 
     void write(const Record& r) {
@@ -224,12 +230,45 @@ private:
     bool owned_ = false;
 };
 
+// --timing: wall seconds per phase of the host loop. Each call charges the
+// time since the previous one, so the phases add up to the total.
+class Phases {
+public:
+    Phases() : on_(timing_requested()), start_(clock::now()), last_(start_) {}
+    bool on() const { return on_; }
+    void operator()(double& phase) {
+        if (!on_) return;
+        const auto now = clock::now();
+        phase += std::chrono::duration<double>(now - last_).count();
+        last_ = now;
+    }
+    double total() const { return std::chrono::duration<double>(clock::now() - start_).count(); }
+
+    static bool timing_requested() {
+        const char* value = std::getenv("CUDA_DEMUX_TIMING");
+        return value && value[0] && value[0] != '0';
+    }
+
+private:
+    using clock = std::chrono::steady_clock;
+    bool on_;
+    clock::time_point start_, last_;
+};
+
+void print_gpu_times(const nanopore::Matcher::Times& gpu, size_t batches) {
+    std::fprintf(stderr, "Timing (s): GPU split: copy to device %.3f, kernel %.3f, copy from device %.3f; "
+                         "%zu batches\n", gpu.copy_in, gpu.kernel, gpu.copy_out, batches);
+}
+
 }  // namespace
 
 void demux_nanopore(const std::string& input, const std::string& barcodes,
                     const std::string& output, bool gzip, int gzip_level,
                     int max_edits, int batch_size, int device, bool verbose,
                     const std::string& model) {
+    Phases lap;
+    double t_setup = 0, t_read = 0, t_pack = 0, t_gpu = 0, t_write = 0, t_close = 0;
+    size_t batches = 0;
     const auto panel = load_panel(barcodes, max_edits);
     if (model.empty() && fs::path(input).extension() == ".pod5")
         throw std::runtime_error("Raw POD5 input needs a basecalling model; supply --model <HAC_MODEL.zip>");
@@ -237,6 +276,7 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     if (fs::is_directory(input) && fs::exists(output) && fs::equivalent(input, output))
         throw std::runtime_error("Choose an output directory distinct from the FASTQ input directory");
     nanopore::Matcher matcher(panel.sequences, batch_size, device);
+    matcher.set_timing(lap.on());
 
     fs::create_directories(output);
     std::vector<std::unique_ptr<Output>> writers;
@@ -253,8 +293,11 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     size_t batch_bytes = 0, total = 0, unclassified = 0;
     std::vector<Record> batch;
     std::vector<nanopore::ReadEnds> ends;
+    lap(t_setup);
     auto flush = [&] {
         if (batch.empty()) return;
+        lap(t_read);
+        ++batches;
         ends.resize(batch.size());
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto& seq = batch[i].sequence;
@@ -264,7 +307,9 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
             seq.copy(e.front, e.length);
             if (e.has_separate_rear) seq.copy(e.rear, e.length, seq.size() - e.length);
         }
+        lap(t_pack);
         const auto slots = matcher.classify(ends, max_edits);
+        lap(t_gpu);
         for (size_t i = 0; i < slots.size(); ++i) {
             const bool unknown = slots[i] < 0;
             writers[unknown ? panel.names.size() : static_cast<size_t>(slots[i])]->write(batch[i]);
@@ -273,6 +318,7 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
         total += batch.size();
         batch.clear();
         batch_bytes = 0;
+        lap(t_write);
     };
 
     auto process_stream = [&](FastqInput& stream) {
@@ -298,10 +344,18 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
         caller.finish();  // EOF alone also occurs if inference fails mid-run.
     }
     flush();
+    lap(t_read);
     for (auto& w : writers) w->close();
     for (auto& w : writers) w->keep();
+    lap(t_close);
     std::cout << "Nanopore reads: " << total << ", classified: " << total - unclassified
               << ", unclassified: " << unclassified << '\n';
+    if (lap.on()) {
+        std::fprintf(stderr, "Timing (s): total %.3f = setup %.3f + read and parse %.3f + pack read ends %.3f "
+                             "+ GPU %.3f + write FASTQ %.3f + close outputs %.3f\n",
+                     lap.total(), t_setup, t_read, t_pack, t_gpu, t_write, t_close);
+        print_gpu_times(matcher.times(), batches);
+    }
 }
 
 namespace {
@@ -319,6 +373,22 @@ std::string json_string(const std::string& s) {
     return out + '"';
 }
 
+// The tagging search on the host: the per-slot routine the kernel runs, spread
+// over the OpenMP threads. Needs no CUDA device.
+void tag_on_cpu(const std::vector<nanopore::ReadEnds>& ends, const std::vector<nanopore::Barcode>& panel,
+                const std::vector<int>& windows, bool forward_only, int max_edits,
+                std::vector<nanopore::TagSlot>& slots) {
+    const size_t samples = panel.size();
+    slots.resize(ends.size() * samples * nanopore::tag_slots);
+    #pragma omp parallel for schedule(static)
+    for (size_t r = 0; r < ends.size(); ++r) {
+        nanopore::TagSlot* out = &slots[r * samples * nanopore::tag_slots];
+        for (size_t b = 0; b < samples; ++b)
+            for (int k = 0; k < nanopore::tag_slots; ++k)
+                *out++ = nanopore::tag_slot(ends[r], panel[b], windows[b], k, forward_only, max_edits);
+    }
+}
+
 struct TagCounts {
     size_t reads = 0, forward = 0, reverse = 0, front = 0, rear = 0;
     std::array<size_t, 5> edits{};  // reads by their best distance to this barcode
@@ -327,12 +397,22 @@ struct TagCounts {
 }  // namespace
 
 void tag_nanopore(const NanoporeTagOptions& o) {
+    Phases lap;
+    double t_setup = 0, t_read = 0, t_match = 0, t_tally = 0, t_close = 0;
+    size_t batches = 0;
     const auto panel = load_panel(o.barcodes, o.max_edits, true);
     if (fs::path(o.input).extension() == ".pod5")
         throw std::runtime_error("--tag reads basecalled FASTQ; POD5 input is not supported in this mode");
     const auto files = input_files(o.input);
     const size_t samples = panel.names.size();
-    nanopore::Matcher matcher(panel.sequences, o.batch_size, o.device, panel.windows);
+    std::unique_ptr<nanopore::Matcher> matcher;
+    std::vector<nanopore::Barcode> host_panel;
+    if (o.cpu) {
+        for (const auto& sequence : panel.sequences) host_panel.push_back(nanopore::encode_barcode(sequence));
+    } else {
+        matcher = std::make_unique<nanopore::Matcher>(panel.sequences, o.batch_size, o.device, panel.windows);
+        matcher->set_timing(lap.on());
+    }
 
     // Create both reports first, so a name collision fails before any work.
     std::unique_ptr<Output> summary, table;
@@ -354,9 +434,14 @@ void tag_nanopore(const NanoporeTagOptions& o) {
     std::vector<size_t> lengths;
     std::vector<nanopore::TagSlot> slots;
     std::string rows;
+    lap(t_setup);
     auto flush = [&] {
         if (ends.empty()) return;
-        matcher.tag(ends, o.forward_only, slots);
+        lap(t_read);
+        ++batches;
+        if (matcher) matcher->tag(ends, o.forward_only, o.max_edits, slots);
+        else tag_on_cpu(ends, host_panel, panel.windows, o.forward_only, o.max_edits, slots);
+        lap(t_match);
         std::vector<size_t> found;
         for (size_t r = 0; r < ends.size(); ++r) {
             found.clear();
@@ -399,6 +484,7 @@ void tag_nanopore(const NanoporeTagOptions& o) {
         ends.clear();
         ids.clear();
         lengths.clear();
+        lap(t_tally);
     };
 
     for (const auto& path : files) {
@@ -424,6 +510,7 @@ void tag_nanopore(const NanoporeTagOptions& o) {
         }
     }
     flush();
+    lap(t_read);
 
     if (summary) {
         std::ostringstream json;
@@ -473,6 +560,7 @@ void tag_nanopore(const NanoporeTagOptions& o) {
     }
     for (auto* report : {summary.get(), table.get()}) if (report) report->close();
     for (auto* report : {summary.get(), table.get()}) if (report) report->keep();
+    lap(t_close);
 
     std::cout << "Nanopore reads: " << total << ", tagged: " << tagged
               << ", untagged: " << total - skipped - tagged;
@@ -482,4 +570,11 @@ void tag_nanopore(const NanoporeTagOptions& o) {
         for (size_t b = 0; b < samples; ++b) std::cout << (b ? ", " : "; ") << panel.names[b] << ": " << counts[b].reads;
     }
     std::cout << '\n';
+    if (lap.on()) {
+        std::fprintf(stderr, "Timing (s): total %.3f = setup %.3f + read, parse and pack read ends %.3f "
+                             "+ %s %.3f + tally and table %.3f + write reports %.3f\n",
+                     lap.total(), t_setup, t_read, matcher ? "GPU" : "CPU matching", t_match, t_tally, t_close);
+        if (matcher) print_gpu_times(matcher->times(), batches);
+        else std::fprintf(stderr, "Timing (s): %zu batches, %d OpenMP threads\n", batches, omp_get_max_threads());
+    }
 }
