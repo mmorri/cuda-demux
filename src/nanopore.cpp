@@ -135,11 +135,14 @@ public:
                      path == standard_input ? gzdopen(dup(STDIN_FILENO), "rb") : gzopen(path.c_str(), "rb")) {}
     ~FastqInput() { gzclose(file_); }
 
+    // A record whose sequence and quality lines are both empty is a read of
+    // length zero, which basecallers emit after trimming. It is kept: it
+    // matches no barcode. A file that ends before the quality line is invalid.
     bool next(Record& r) {
         if (!line(r.header)) return false;
         ++record_;
         if (r.header.size() < 2 || r.header[0] != '@' ||
-            !line(r.sequence) || r.sequence.empty() || !line(r.plus) || r.plus.empty() || r.plus[0] != '+' ||
+            !line(r.sequence) || !line(r.plus) || r.plus.empty() || r.plus[0] != '+' ||
             !line(r.quality) || r.quality.size() != r.sequence.size()) {
             throw std::runtime_error("Invalid four-line FASTQ record " + std::to_string(record_) + " in " + path_);
         }

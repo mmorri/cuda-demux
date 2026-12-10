@@ -132,6 +132,20 @@ def gpu_tests(binary, root, allow_skip):
     check((plain / "s64.fastq").read_text() == exact, "sample index 64 lost")
     check((plain / "unclassified.fastq").read_text() == tie, "ambiguous read assigned")
 
+    # A read of length zero is kept and matches nothing. A file that ends
+    # where its quality line should start is rejected.
+    panel.write_text(f">a\n{a}\n>b\n{b}\n")
+    empty = record("empty", "")
+    single.write_text(record("first", a) + empty + record("last", b))
+    result = run(binary, single, panel, root / "zero", "--batch-size", "2")
+    check(result.returncode == 0 and "reads: 3, classified: 2, unclassified: 1" in result.stdout,
+          result.stdout + result.stderr)
+    check((root / "zero" / "unclassified.fastq").read_text() == empty, "zero-length read not preserved")
+    single.write_text(record("first", a) + empty[:-1])
+    result = run(binary, single, panel, root / "zero_cut")
+    check(result.returncode != 0 and "record 2" in result.stderr and not list((root / "zero_cut").iterdir()),
+          "record without a quality line accepted")
+
     # A malformed record after a flushed batch must report failure and clean
     # its outputs. Existing files must survive both collisions and retries.
     panel.write_text(f">a\n{a}\n>b\n{b}\n")
@@ -242,6 +256,12 @@ def tag_tests(binary, root):
             outputs.append(result.stdout)
         check(outputs[0] == outputs[1], f"{options}: host and GPU counts differ")
     check("skipped (shorter than 150): 3" in result.stdout, result.stdout)
+    for matcher in [(), ("--cpu",)]:
+        result = subprocess.run([binary, "--nanopore", "--tag", "--input", "-", "--barcodes", panel,
+                                 "--min-length", "1", *matcher], input=record("empty", "") + record("one", left),
+                                capture_output=True, text=True)
+        check(result.returncode == 0 and "reads: 2, tagged: 1, untagged: 0, skipped (shorter than 1): 1" in
+              result.stdout, f"zero-length read {matcher}: {result.stdout}{result.stderr}")
     rows.unlink()
     result = subprocess.run([binary, "--nanopore", "--tag", "--cpu", "--input", "-", "--barcodes", panel,
                              "--tag-reads", rows], input=reads.read_text(), capture_output=True, text=True)
