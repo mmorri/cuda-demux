@@ -79,13 +79,24 @@ def gpu_tests(binary, root, allow_skip):
     (reads / "b.fq.gz").write_bytes(gzip.compress(records[5].encode()) +
                                      gzip.compress("".join(records[6:]).rstrip("\n").encode()))
     (reads / "a.fastq").write_bytes("".join(records[:5]).replace("\n", "\r\n").encode())
-    result = run(binary, reads, panel, out, "--gzip-level", "2", "--batch-size", "3")
+    counts = root / "counts.json"
+    result = run(binary, reads, panel, out, "--gzip-level", "2", "--batch-size", "3", "--summary", counts)
     if allow_skip and result.returncode and "selecting Nanopore CUDA device" in result.stderr and any(
             s in result.stderr for s in ["no CUDA-capable device", "driver version is insufficient"]):
         print(result.stderr)
         sys.exit(77)
     check(result.returncode == 0, result.stderr)
-    check("Nanopore reads: 12, classified: 8, unclassified: 4" in result.stdout, result.stdout)
+    check(result.stdout == "Nanopore reads: 12, classified: 8, unclassified: 4\n", result.stdout)
+    report = json.loads(counts.read_text())
+    check((report["mode"], report["barcode_edits"], report["reads"], report["reads_classified"],
+           report["reads_unclassified"]) == ("demultiplex", 2, 12, 8, 4), report)
+    check(report["barcodes"] == [{"name": "a", "length": 24, "reads": 5}, {"name": "b", "length": 24, "reads": 2},
+                                 {"name": "long", "length": 64, "reads": 1},
+                                 {"name": "unused", "length": 24, "reads": 0}], report["barcodes"])
+    # An existing summary is kept; the run fails before writing reads.
+    result = run(binary, reads, panel, root / "again", "--summary", counts)
+    check(result.returncode != 0 and json.loads(counts.read_text()) == report, "summary overwritten")
+    check(not list((root / "again").iterdir()), "partial output after summary collision")
     for name in ["a", "b", "long", "unused", "unclassified"]:
         expected = "".join(rec for rec, (dest, _) in zip(records, cases) if dest == name)
         actual = gzip.decompress((out / (name + ".fastq.gz")).read_bytes()).decode()
@@ -126,7 +137,7 @@ def gpu_tests(binary, root, allow_skip):
     panel.write_text(f">a\n{a}\n>b\n{b}\n")
     failure_out = root / "failure"
     single.write_text(record("good", a) + "@bad\nACGT\n+\nII\n")
-    result = run(binary, single, panel, failure_out, "--batch-size", "1")
+    result = run(binary, single, panel, failure_out, "--batch-size", "1", "--summary", failure_out / "counts.json")
     check(result.returncode != 0 and "record 2" in result.stderr, result.stderr)
     check(not list(failure_out.iterdir()), "partial output after invalid FASTQ")
     damaged = root / "damaged.fq.gz"

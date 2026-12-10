@@ -25,6 +25,7 @@ void print_usage() {
                  "       cuda-demux --nanopore --input <POD5, FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
                  "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose] [--timing]\n"
+                 "                  [--summary <JSON>]\n"
                  "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
                  "  --input -          read plain or gzipped FASTQ from standard input\n"
                  "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n"
@@ -34,7 +35,7 @@ void print_usage() {
                  "  --tag              report every barcode found on each read (several per read allowed);\n"
                  "                     reads are counted, not rewritten. A FASTA header may carry window=N\n"
                  "                     (1-150) to limit that barcode's search to the first and last N bases\n"
-                 "  --summary <JSON>   write the tagging counts to this file\n"
+                 "  --summary <JSON>   write the counts per barcode to this file (either Nanopore mode)\n"
                  "  --tag-reads <TSV>  write one row per barcode hit (reads without a hit are not listed)\n"
                  "  --forward-only     with --tag, search the barcodes as given, not their reverse complements\n"
                  "  --min-length N     with --tag, count reads shorter than N bases as skipped\n"
@@ -115,8 +116,9 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
         if (!nanopore && (!barcodes.empty() || !opt_edits.empty() || !model.empty()))
             throw std::runtime_error("--barcodes, --barcode-edits and --model require --nanopore");
-        if (!tag && (!summary.empty() || !tag_reads.empty() || forward_only || cpu || !opt_min_length.empty()))
-            throw std::runtime_error("--summary, --tag-reads, --forward-only, --min-length and --cpu "
+        if (!nanopore && !summary.empty()) throw std::runtime_error("--summary requires --nanopore");
+        if (!tag && (!tag_reads.empty() || forward_only || cpu || !opt_min_length.empty()))
+            throw std::runtime_error("--tag-reads, --forward-only, --min-length and --cpu "
                                      "require --nanopore --tag");
         if (tag) {
             if (!nanopore) throw std::runtime_error("--tag requires --nanopore");
@@ -164,7 +166,7 @@ int main(int argc, char* argv[]) {
                            opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4),
                            env_number("CUDA_DEMUX_BATCH_SIZE", 4096, 1, 65535),
                            env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max()),
-                           verbose && verbose[0] && verbose[0] != '0', model);
+                           verbose && verbose[0] && verbose[0] != '0', model, summary);
             return 0;
         }
 

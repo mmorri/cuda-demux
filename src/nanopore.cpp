@@ -268,6 +268,8 @@ private:
     clock::time_point start_, last_;
 };
 
+std::string json_string(const std::string& s);
+
 void print_gpu_times(const nanopore::Matcher::Times& gpu, size_t batches) {
     std::fprintf(stderr, "Timing (s): GPU split: copy to device %.3f, kernel %.3f, copy from device %.3f; "
                          "%zu batches\n", gpu.copy_in, gpu.kernel, gpu.copy_out, batches);
@@ -278,7 +280,7 @@ void print_gpu_times(const nanopore::Matcher::Times& gpu, size_t batches) {
 void demux_nanopore(const std::string& input, const std::string& barcodes,
                     const std::string& output, bool gzip, int gzip_level,
                     int max_edits, int batch_size, int device, bool verbose,
-                    const std::string& model) {
+                    const std::string& model, const std::string& summary) {
     Phases lap;
     double t_setup = 0, t_read = 0, t_pack = 0, t_gpu = 0, t_write = 0, t_close = 0;
     size_t batches = 0;
@@ -294,6 +296,11 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     matcher.set_timing(lap.on());
 
     fs::create_directories(output);
+    std::unique_ptr<Output> report;
+    if (!summary.empty()) {
+        report = std::make_unique<Output>(summary);
+        report->open("wbT");
+    }
     std::vector<std::unique_ptr<Output>> writers;
     const std::string mode = gzip ? "wb" + std::to_string(gzip_level) : "wbT";
     auto names = panel.names;
@@ -306,6 +313,7 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
 
     constexpr size_t byte_budget = 8u << 20;
     size_t batch_bytes = 0, total = 0, unclassified = 0;
+    std::vector<size_t> assigned(names.size());  // reads per output file
     std::vector<Record> batch;
     std::vector<nanopore::ReadEnds> ends;
     lap(t_setup);
@@ -327,7 +335,9 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
         lap(t_gpu);
         for (size_t i = 0; i < slots.size(); ++i) {
             const bool unknown = slots[i] < 0;
-            writers[unknown ? panel.names.size() : static_cast<size_t>(slots[i])]->write(batch[i]);
+            const size_t file = unknown ? panel.names.size() : static_cast<size_t>(slots[i]);
+            writers[file]->write(batch[i]);
+            ++assigned[file];
             unclassified += unknown;
         }
         total += batch.size();
@@ -360,8 +370,24 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     }
     flush();
     lap(t_read);
+    if (report) {
+        std::ostringstream json;
+        json << "{\n  \"mode\": \"demultiplex\",\n  \"input\": " << json_string(input)
+             << ",\n  \"barcode_edits\": " << max_edits
+             << ",\n  \"reads\": " << total
+             << ",\n  \"reads_classified\": " << total - unclassified
+             << ",\n  \"reads_unclassified\": " << unclassified
+             << ",\n  \"barcodes\": [";
+        for (size_t b = 0; b < panel.names.size(); ++b)
+            json << (b ? "," : "") << "\n    {\"name\": " << json_string(panel.names[b])
+                 << ", \"length\": " << panel.sequences[b].size() << ", \"reads\": " << assigned[b] << "}";
+        json << "\n  ]\n}\n";
+        report->text(json.str());
+        report->close();
+    }
     for (auto& w : writers) w->close();
     for (auto& w : writers) w->keep();
+    if (report) report->keep();
     lap(t_close);
     std::cout << "Nanopore reads: " << total << ", classified: " << total - unclassified
               << ", unclassified: " << unclassified << '\n';

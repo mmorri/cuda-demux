@@ -136,6 +136,9 @@ For untrimmed four-line FASTQ, use the same barcode FASTA and omit `--model`.
   header (including read ID and metadata), sequence, separator, and qualities
   are preserved in input order within each file. Select a fresh output path
   for each run. Existing FASTQ files with the same names are protected.
+- The run prints the total, classified and unclassified read counts.
+  `--summary <JSON>` also writes the read count of every barcode to a new
+  file.
 - Barcode matching batches default to 4096 reads with an 8 MiB FASTQ data budget. A read larger
   than the budget is processed individually. Only the end windows are sent
   to the GPU. Use `--batch-size N` and `--device N` to select the read cap
