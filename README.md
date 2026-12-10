@@ -48,7 +48,10 @@ The code is hosted on GitHub at: [https://github.com/mmorri/cuda-demux](https://
 5. Verify the binary is created:
    ```bash
    ls cuda-demux
+   ./cuda-demux --version
    ```
+   `--version` prints the `git describe` of the checkout at configure time.
+   When building from a source archive, pass `-DCUDA_DEMUX_VERSION=<release>`.
 
 ## Nanopore sequencing on NVIDIA Jetson Orin
 

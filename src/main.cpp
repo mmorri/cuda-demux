@@ -16,7 +16,8 @@
 namespace {
 
 void print_usage() {
-    std::cerr << "Usage: cuda-demux --input <RUN_FOLDER> --samplesheet <CSV> --output <OUTPUT_FOLDER>\n"
+    std::cerr << "Usage: cuda-demux --version\n"
+                 "       cuda-demux --input <RUN_FOLDER> --samplesheet <CSV> --output <OUTPUT_FOLDER>\n"
                  "  [--gzip] [--gzip-level N]        gzip FASTQ output (level 1-9, default 1)\n"
                  "  [--barcode-mismatches N]         mismatches allowed per index (0-4, default 1)\n"
                  "  [--batch-size N] [--gpu-mem-fraction F] [--device N]\n"
@@ -102,6 +103,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--verbose") { setenv("CUDA_DEMUX_VERBOSE", "1", 1); }
             else if (arg == "--timing") { setenv("CUDA_DEMUX_TIMING", "1", 1); }
             else if (arg == "--help" || arg == "-h") { print_usage(); return 0; }
+            else if (arg == "--version") { std::cout << "cuda-demux " CUDA_DEMUX_VERSION "\n"; return 0; }
             else {
                 std::cerr << "Unknown or incomplete argument: " << arg << "\n";
                 print_usage();

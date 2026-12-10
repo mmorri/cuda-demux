@@ -28,6 +28,9 @@ def reverse(seq):
 
 
 def invalid_panels(binary, root):
+    result = subprocess.run([binary, "--version"], capture_output=True, text=True)
+    check(result.returncode == 0 and result.stdout.startswith("cuda-demux ") and
+          len(result.stdout.split()) == 2, result.stdout + result.stderr)
     reads = root / "in.fastq"
     reads.write_text(record("r", "AGTT"))
     panel, out = root / "barcodes.fa", root / "out"

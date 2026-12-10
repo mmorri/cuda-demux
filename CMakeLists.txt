@@ -136,6 +136,22 @@ add_executable(cuda-demux
 
 target_include_directories(cuda-demux PRIVATE ${PROJECT_BINARY_DIR}/generated)
 
+# --version reports the Git description of the checkout at configure time.
+# Builds from a source archive pass -DCUDA_DEMUX_VERSION=<release>.
+if(NOT CUDA_DEMUX_VERSION)
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+                    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                    OUTPUT_VARIABLE CUDA_DEMUX_VERSION
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  endif()
+endif()
+if(NOT CUDA_DEMUX_VERSION)
+  set(CUDA_DEMUX_VERSION "unknown")
+endif()
+target_compile_definitions(cuda-demux PRIVATE CUDA_DEMUX_VERSION="${CUDA_DEMUX_VERSION}")
+
 # Set CUDA properties
 set_target_properties(cuda-demux PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
