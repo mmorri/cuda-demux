@@ -64,7 +64,8 @@ cmake --build build-orin --parallel 2
 
 ### Raw DNA POD5 to per-sample FASTQ
 
-The raw caller supports simplex R10.4.1 / E8.2 Kit 14 DNA at 400 bases/s.
+Use the integrated caller to turn raw signal into per-sample FASTQ in one pass,
+without installing a separate basecalling executable. It supports simplex R10.4.1 / E8.2 Kit 14 DNA at 400 bases/s.
 Install CUDA-enabled PyTorch in the Python environment used by `python3`;
 on Orin, use the build for your JetPack version. The POD5 path uses the
 published Bonito HAC weights directly and runs independently of Dorado.
@@ -97,8 +98,9 @@ ACAGACGACTACAAACGGAATCGA
 Run the complete workflow on one POD5 file or a directory of POD5 files.
 Directories are searched recursively. Each read's signal is cut into
 overlapping windows, and windows from consecutive reads are called together,
-512 at a time. The encoder and the traceback over its 4-mer CRF scores both
-run on the GPU. Called reads stream into the barcode matcher in input order.
+512 at a time by default. The encoder runs on the GPU. On Orin and other
+GPUs with compute capability 7.5 or higher, a compiled CUDA kernel traces
+the 4-mer CRF scores. Each block processes one complete window. Called reads stream into the barcode matcher in input order.
 
 ```bash
 ./build-orin/cuda-demux --nanopore --input pod5/ --model "$MODEL" \
@@ -172,18 +174,24 @@ python3 -m pip install edlib pysam
 python3 tests/check_pod5.py ./build-orin/cuda-demux --cache ~/.cache/cuda-demux/check-pod5
 ```
 
+On 414 Lambda control reads from a 5 kHz MinION run, the earlier batched
+decoder achieved 96.81% alignment identity. Dorado HAC with the same model
+achieved 97.01% on those reads. [Review measurements](POD5_NEXT_STEPS.md)
+
 On an RTX A4500 the raw 4 kHz test produced 3,804 edits across 87,252
 reference bases (95.64% aggregate agreement, 81.36–98.97% per read).
 The 5 kHz fixture produced two NB37, two NB42 and two unclassified reads.
-Built and run on a Jetson AGX Orin 64GB (JetPack 6), the test gives the same
+The earlier batched PyTorch decoder ran on a Jetson AGX Orin 64GB
+(JetPack 6) and gave the same
 3,804 edits. Calling the 14 reads (1,016,064 samples) takes 9 s there with
 batched windows, against 52 s with one window per network pass, start-up
 included. Throughput and memory use on full runs still need measurement. The
 FASTQ-only regression test is `python3 tests/test_nanopore.py ./build-orin/cuda-demux`.
 
 `python3 tests/check_pod5_decode.py` checks the batched encoder and traceback
-against one-window references on synthetic input. It needs PyTorch, but
-neither a GPU nor model files.
+against one-window references on synthetic input. To exercise the compiled kernel,
+run `python3 tests/check_pod5_decode.py --device cuda:0 --ptx build-orin/generated/pod5_traceback.ptx`.
+The executable includes the PTX and loads it through the CUDA driver at runtime.
 
 ## Illumina usage
 

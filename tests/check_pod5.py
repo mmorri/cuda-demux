@@ -94,7 +94,7 @@ def reference_check(reads, bam):
     agreement = 1 - errors / bases
     print(f"{len(compared)} reads, {bases} reference bases, {errors} edits, "
           f"{agreement:.2%} aggregate agreement (per read {min(agreements):.2%}–{max(agreements):.2%})")
-    check(agreement >= 0.90, "Aggregate genomic reference agreement fell below 90%")
+    check(errors <= 4200, f"Genomic fixture exceeded 4,200 edits: {errors}")
 
 
 def run(binary, cache, work):

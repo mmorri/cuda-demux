@@ -13,6 +13,7 @@ import sys
 if sys.path and sys.path[0] == "":
     del sys.path[0]
 
+import ctypes
 import hashlib
 import io
 import math
@@ -207,6 +208,58 @@ def decode(scores, lengths, begin, end):
     return [(called[emitted[:, n], n], errors[emitted[:, n], n]) for n in range(count)]
 
 
+class CudaTraceback:
+    """Load the binary's compiled PTX once in the worker's PyTorch CUDA context."""
+    def __init__(self, ptx, device):
+        self.driver = ctypes.CDLL("libcuda.so.1")
+        ptr = ctypes.c_void_p
+        self.driver.cuModuleLoadData.argtypes = [ctypes.POINTER(ptr), ctypes.c_char_p]
+        self.driver.cuModuleGetFunction.argtypes = [ctypes.POINTER(ptr), ptr, ctypes.c_char_p]
+        self.driver.cuGetErrorString.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
+        self.driver.cuLaunchKernel.argtypes = [ptr, *([ctypes.c_uint] * 7), ptr, ctypes.POINTER(ptr), ptr]
+        self.module, self.kernel = ptr(), ptr()
+        with torch.cuda.device(device):
+            # The driver and torch must use the same primary context.
+            torch.empty(0, device=device)
+            self.device = torch.device("cuda", torch.cuda.current_device())
+            self.check(self.driver.cuModuleLoadData(ctypes.byref(self.module), ptx))
+            self.check(self.driver.cuModuleGetFunction(ctypes.byref(self.kernel), self.module, b"pod5_traceback"))
+
+    def check(self, status):
+        if status:
+            message = ctypes.c_char_p()
+            self.driver.cuGetErrorString(status, ctypes.byref(message))
+            reason = message.value.decode() if message.value else str(status)
+            raise RuntimeError(f"CUDA POD5 traceback: {reason}")
+
+    def __call__(self, scores, lengths, begin, end):
+        frames, count, width = scores.shape
+        device = scores.device
+        bounds = (lengths, begin, end)
+        if (width != 1024 or scores.dtype != torch.float16 or device != self.device or
+                any(t.shape != (count,) or t.device != device or t.dtype != torch.int64 for t in bounds)):
+            raise ValueError("Invalid POD5 score tensor or window bounds for the CUDA traceback")
+        scores = scores.contiguous()
+        lengths, begin, end = (t.contiguous() for t in bounds)
+        moves = torch.empty((frames, count, 256), device=device, dtype=torch.uint8)
+        calls = torch.full((frames, count), 4, device=device, dtype=torch.uint8)
+        errors = torch.empty((frames, count), device=device, dtype=torch.float32)
+        buffers = (scores, lengths, begin, end, moves, calls, errors)
+        pointers = [ctypes.c_void_p(t.data_ptr()) for t in buffers]
+        pointers.insert(1, ctypes.c_int(frames))
+        args = (ctypes.c_void_p * len(pointers))(*(ctypes.addressof(p) for p in pointers))
+        with torch.cuda.device(device):
+            stream = torch.cuda.current_stream(device).cuda_stream
+            self.check(self.driver.cuLaunchKernel(self.kernel, count, 1, 1, 256, 1, 1, 0, stream, args, None))
+            calls = calls.cpu().numpy()
+            errors = errors.cpu().numpy().astype(np.float64)
+        result = []
+        for n in range(count):
+            emitted = calls[:, n] < 4
+            result.append((calls[emitted, n], errors[emitted, n]))
+        return result
+
+
 def fastq_strings(called, errors, table=None):
     """Bases and Phred+33 qualities of one window: capped at Q40, or looked up in a calibration table."""
     if table is None:
@@ -262,12 +315,12 @@ def score_batch(batch, net, device, config):
 
 
 @torch.inference_mode()
-def call_batch(batch, net, device, config, table=None):
+def call_batch(batch, net, device, config, table=None, traceback=decode):
     """Call a list of (window, begin, end). Returns (sequence, quality) per window."""
     scores, lengths = score_batch(batch, net, device, config)
     begin = torch.tensor([b for _, b, _ in batch], device=device)
     end = torch.tensor([e for _, _, e in batch], device=device)
-    return [fastq_strings(*call, table) for call in decode(scores, lengths, begin, end)]
+    return [fastq_strings(*call, table) for call in traceback(scores, lengths, begin, end)]
 
 
 def out_of_memory(exc):
@@ -309,7 +362,7 @@ def check_chemistry(info, rate):
                          f"{flowcell}, {kit}, {info.sample_rate} Hz, speed {speed or 'unspecified'}")
 
 
-def main(path, model, device_number):
+def main(path, model, device_number, ptx=None):
     path = Path(path)
     if path.is_dir():
         files = sorted(p for p in path.rglob("*.pod5") if p.is_file())
@@ -321,6 +374,9 @@ def main(path, model, device_number):
     table = quality_table(model)
     device = torch.device("cuda", int(device_number))
     net, name, rate, stride, config = load_model(model, device)
+    traceback = decode
+    if ptx is not None and torch.cuda.get_device_capability(device) >= (7, 5):
+        traceback = CudaTraceback(ptx.encode(), device)
     reads = skipped = 0
     checked = set()
     queue, batch = deque(), []  # reads awaiting windows, in input order; windows awaiting the GPU
@@ -330,7 +386,7 @@ def main(path, model, device_number):
         while len(batch) >= limit or (final and batch):
             head = batch[:limit]
             try:
-                calls = call_batch([w[2:] for w in head], net, device, config, table)
+                calls = call_batch([w[2:] for w in head], net, device, config, table, traceback)
             except RuntimeError as exc:
                 if not out_of_memory(exc):
                     raise
@@ -382,11 +438,11 @@ def main(path, model, device_number):
 
 if __name__ == "__main__":
     try:
-        path, model, device = sys.argv[1:]
+        path, model, device, *ptx = sys.argv[1:]
         path, model = Path(path).resolve(), Path(model).resolve()
         # lib_pod5 migrates older input schemas in scratch files under cwd.
         with tempfile.TemporaryDirectory(prefix="cuda-demux-pod5-") as scratch:
             os.chdir(scratch)
-            main(path, model, device)
+            main(path, model, device, *ptx)
     except Exception as exc:
         sys.exit(f"POD5 basecaller: {exc}")

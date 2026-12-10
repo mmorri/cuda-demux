@@ -121,8 +121,25 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/pod5_basecall
 file(READ "${PROJECT_SOURCE_DIR}/src/pod5_basecall.py" POD5_SCRIPT)
 configure_file(src/pod5_script.h.in generated/pod5_script.h @ONLY)
 
+# Ship the compiled kernel inside the binary with the Python worker. A single
+# virtual architecture produces PTX that the driver can load on Ampere/Orin.
+set(pod5_ptx "${PROJECT_BINARY_DIR}/generated/pod5_traceback.ptx")
+set(pod5_ptx_header "${PROJECT_BINARY_DIR}/generated/pod5_traceback.h")
+set(pod5_host_flags)
+if(CMAKE_CUDA_HOST_COMPILER)
+    list(APPEND pod5_host_flags -ccbin "${CMAKE_CUDA_HOST_COMPILER}")
+endif()
+add_custom_command(OUTPUT "${pod5_ptx}" "${pod5_ptx_header}"
+    COMMAND "${CMAKE_CUDA_COMPILER}" ${pod5_host_flags} -allow-unsupported-compiler
+            --ptx -std=c++14 -arch=compute_75 "${PROJECT_SOURCE_DIR}/src/pod5_traceback.cu" -o "${pod5_ptx}"
+    COMMAND "${CMAKE_COMMAND}" "-DPTX=${pod5_ptx}" "-DHEADER=${pod5_ptx_header}"
+            -P "${PROJECT_SOURCE_DIR}/src/embed_pod5_ptx.cmake"
+    DEPENDS src/pod5_traceback.cu src/embed_pod5_ptx.cmake
+    VERBATIM)
+
 # Add the source files
 add_executable(cuda-demux
+    "${pod5_ptx_header}"
     src/main.cpp
     src/nanopore.cpp
     src/pod5_input.cpp

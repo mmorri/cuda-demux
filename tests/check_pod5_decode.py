@@ -63,7 +63,7 @@ def reference_decode(scores, begin, end):
     return "".join(sequence[::-1]), "".join(quality[::-1])
 
 
-def check_decode(device, rng):
+def check_decode(device, rng, native=None):
     windows = bases = quality_differences = 0
     for trial in range(4):
         count, frames = 6, 300
@@ -74,12 +74,15 @@ def check_decode(device, rng):
         lengths[0] = frames
         begin = np.array([rng.integers(0, size) for size in lengths])
         end = np.array([rng.integers(first, size + 1) for first, size in zip(begin, lengths)])
-        calls = caller.decode(torch.from_numpy(scores).to(device), torch.from_numpy(lengths).to(device),
+        if native:
+            scores = scores.astype(np.float16)
+        traceback = native or caller.decode
+        calls = traceback(torch.from_numpy(scores).to(device), torch.from_numpy(lengths).to(device),
                               torch.from_numpy(begin).to(device), torch.from_numpy(end).to(device))
         for n, call in enumerate(calls):
             sequence, quality = caller.fastq_strings(*call)
             want_sequence, want_quality = reference_decode(
-                scores[:lengths[n], n].reshape(-1, 256, 4), int(begin[n]), int(end[n]))
+                scores[:lengths[n], n].astype(np.float32).reshape(-1, 256, 4), int(begin[n]), int(end[n]))
             assert sequence == want_sequence, f"bases differ in trial {trial}, window {n}"
             steps = [abs(ord(a) - ord(b)) for a, b in zip(quality, want_quality)]
             assert max(steps, default=0) <= 1, f"quality differs by more than one in trial {trial}, window {n}"
@@ -150,8 +153,13 @@ def check_quality():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="cpu")
-    device = torch.device(parser.parse_args().device)
-    check_decode(device, np.random.default_rng(1))
+    parser.add_argument("--ptx", type=Path, help="test the compiled CUDA traceback from the build")
+    args = parser.parse_args()
+    device = torch.device(args.device)
+    if args.ptx and device.type != 'cuda':
+        parser.error('--ptx requires --device cuda:N')
+    native = caller.CudaTraceback(args.ptx.read_bytes(), device) if args.ptx else None
+    check_decode(device, np.random.default_rng(1), native)
     check_encode(device, np.random.default_rng(2))
     check_quality()
     print("ok")

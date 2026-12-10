@@ -23,10 +23,10 @@ Accuracy on 414 Lambda reads, same 1,000 reads, same device:
 | Dorado 2.1.2, HAC v4.3.0 | 38,394 | 1,285,403 | 97.01% | 8.3 s |
 | Dorado 2.1.2, SUP v5.2.0 | 18,985 | 1,285,176 | 98.52% | 23.0 s |
 
-## 1. Decide what the caller is for
+## 1. Purpose of the integrated caller
 
-Dorado on the same device is faster and more accurate with the same weights. The README should say why a caller
-inside cuda-demux is wanted, because the answer decides the rest of this list:
+The integrated caller serves the one-pass POD5-to-sample-FASTQ workflow without a separate basecalling executable.
+The README records the same-weight Lambda comparison above. The original review considered two directions:
 
 - **No second program to install** (one binary, one pass from POD5 to sorted reads): then say so in the README,
   state the accuracy cost above, and keep the caller simple.
@@ -35,13 +35,22 @@ inside cuda-demux is wanted, because the answer decides the rest of this list:
   (`src/pod5_basecall.py`, the quantile step), and the window seams should be stitched rather than decoded from a
   free start each time. These are the likely causes of the gap; none was measured on its own.
 
-## 2. Speed: one compiled kernel for the traceback
+## 2. Compiled CUDA traceback (implemented)
 
-On the branch the traceback runs on the GPU but is still one Python step per frame. Its time falls in proportion to
+Before the compiled kernel, the traceback ran on the GPU with one Python step per frame. Its time falls in proportion to
 the batch: 87.4 s at batch 128, 24.8 s at 512 (default), 8.9 s at 2,048 on the 1,000 reads, while the encoder stays
 near 9 s. One CUDA kernel (or a TorchScript/Triton loop) for the whole frame loop would remove most of that time at
 any batch size and make the default batch a question of memory only. A MinION run wrote about 632,000 samples per
 second; the default batch now just keeps up with one flow cell, with no margin.
+
+The executable now ships a single CUDA kernel for the forward and reverse
+frame loops. On the RTX A4500, decoding 64 FP16 windows of 1,500 frames
+took 3.9 ms versus 731.8 ms with the PyTorch loop (median of three warm runs,
+same scores, including copying the calls to the host). On the 14-read POD5
+fixture the sequences and qualities were byte-identical. End-to-end wall time
+including startup was 2.54 s versus 3.45 s in one run of each version.
+These workstation timings cover the compiled kernel; the AGX Orin figures
+above were measured with the earlier batched implementation.
 
 ## 3. Do not lose a run to one bad file or read
 
@@ -59,8 +68,7 @@ parser and `caller.finish()`).
 
 ## 5. Make the tests prove more
 
-- `tests/check_pod5.py` passes at 90% agreement, which allows twice today's errors (8,725 edits against 3,804).
-  Tighten the bar to the measured value plus a margin, for example 4,200 edits.
+- `tests/check_pod5.py` now limits the genomic fixture to 4,200 edits against the measured 3,804.
 - 5 kHz accuracy rests on one 300-base comparison with a fast-model call. Add a 5 kHz reference comparison
   against a known sequence.
 - Nothing checks quality values. Add a check of predicted against observed error on the reference reads.

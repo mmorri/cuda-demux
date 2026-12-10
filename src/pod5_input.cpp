@@ -1,5 +1,6 @@
 #include "pod5_input.h"
 #include "pod5_script.h"
+#include "pod5_traceback.h"
 
 #include <cerrno>
 #include <cstring>
@@ -14,7 +15,7 @@ extern char** environ;
 
 Pod5Input::Pod5Input(const std::string& input, const std::string& model, int device) {
     const std::string index = std::to_string(device);
-    const char* argv[] = {"python3", "-c", pod5_script, input.c_str(), model.c_str(), index.c_str(), nullptr};
+    const char* argv[] = {"python3", "-c", pod5_script, input.c_str(), model.c_str(), index.c_str(), pod5_ptx, nullptr};
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0)
         throw std::runtime_error("Cannot open basecaller pipe: " + std::string(std::strerror(errno)));
