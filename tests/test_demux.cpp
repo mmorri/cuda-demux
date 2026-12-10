@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -10,6 +12,7 @@
 
 #include "common.h"
 #include "fastq_writer.h"
+#include "../src/nanopore_match.h"
 
 namespace fs = std::filesystem;
 
@@ -182,8 +185,110 @@ static void test_writer_batch() {
     fs::remove_all(out_dir);
 }
 
+// Textbook dynamic programming for the same question the bit-vector matcher
+// answers: best edit distance of the barcode to any substring of the text and
+// the end of the leftmost such substring. Non-ACGT text matches nothing.
+static int plain_distance(const std::string& text, const std::string& barcode, int& end) {
+    const size_t m = barcode.size();
+    std::vector<int> prev(m + 1), cur(m + 1);
+    for (size_t i = 0; i <= m; ++i) prev[i] = static_cast<int>(i);
+    int best = static_cast<int>(m);
+    end = 0;
+    for (size_t j = 1; j <= text.size(); ++j) {
+        const char t = text[j - 1];
+        const bool base = t == 'A' || t == 'C' || t == 'G' || t == 'T';
+        cur[0] = 0;
+        for (size_t i = 1; i <= m; ++i)
+            cur[i] = std::min({prev[i - 1] + !(base && barcode[i - 1] == t), prev[i] + 1, cur[i - 1] + 1});
+        if (cur[m] < best) {
+            best = cur[m];
+            end = static_cast<int>(j);
+        }
+        std::swap(prev, cur);
+    }
+    return best;
+}
+
+static void test_nanopore_distance() {
+    std::mt19937 rng(20);
+    auto random_sequence = [&](int length, const char* alphabet, int letters) {
+        std::string s(length, 'A');
+        for (char& c : s) c = alphabet[rng() % letters];
+        return s;
+    };
+    for (int round = 0; round < 4000; ++round) {
+        const std::string barcode = random_sequence(4 + rng() % 61, "ACGT", 4);
+        std::string text = random_sequence(1 + rng() % nanopore::end_window, "ACGTN", 5);
+        if (round % 2 && text.size() > barcode.size() + 2) {  // plant a noisy copy
+            std::string copy = round % 4 == 1 ? barcode : SampleInfo::reverseComplement(barcode);
+            for (int edits = rng() % 4; edits > 0 && copy.size() > 3; --edits) {
+                const size_t at = rng() % copy.size();
+                if (edits % 3 == 0) copy.erase(at, 1);
+                else if (edits % 3 == 1) copy[at] = "ACGT"[rng() % 4];
+                else copy.insert(at, 1, "ACGT"[rng() % 4]);
+            }
+            if (copy.size() < text.size()) text.replace(rng() % (text.size() - copy.size()), copy.size(), copy);
+        }
+        const nanopore::Barcode masks = nanopore::encode_barcode(barcode);
+        const std::string reverse = SampleInfo::reverseComplement(barcode);
+        const int n = static_cast<int>(text.size()), length = static_cast<int>(barcode.size());
+        int expected_end = 0, end = 0;
+        int expected = plain_distance(text, barcode, expected_end);
+        CHECK(nanopore::distance(text.data(), n, masks.forward, length) == expected);
+        CHECK(nanopore::distance(text.data(), n, masks.forward, length, &end) == expected);
+        CHECK(end == expected_end);
+        end = 0;
+        expected = plain_distance(text, reverse, expected_end);
+        CHECK(nanopore::distance(text.data(), n, masks.reverse, length, &end) == expected);
+        CHECK(end == expected_end);
+    }
+}
+
+// Tagging slots: front and rear windows per barcode, both orientations.
+static void test_nanopore_tag_slot() {
+    const std::string barcode = "ACGATCCTGCAATGGCTACGAGTC";
+    const nanopore::Barcode masks = nanopore::encode_barcode(barcode);
+    auto ends_of = [](const std::string& read) {
+        nanopore::ReadEnds e{};
+        e.length = static_cast<int>(std::min<size_t>(read.size(), nanopore::end_window));
+        e.has_separate_rear = read.size() > nanopore::end_window;
+        read.copy(e.front, e.length);
+        if (e.has_separate_rear) read.copy(e.rear, e.length, read.size() - e.length);
+        return e;
+    };
+    auto slot = [&](const std::string& read, int window, int index, bool forward_only = false) {
+        return nanopore::tag_slot(ends_of(read), masks, window, index, forward_only);
+    };
+    const std::string spacer(300, 'N');
+    // Front, forward, exact: ends at base 3 + 24.
+    nanopore::TagSlot hit = slot("NNN" + barcode + spacer, 150, 0);
+    CHECK(hit.edits == 0 && hit.end == 27);
+    CHECK(slot("NNN" + barcode + spacer, 150, 2).edits == barcode.size());  // absent from the rear
+    // Rear, reverse complement, exact: the last base of the rear window.
+    hit = slot(spacer + SampleInfo::reverseComplement(barcode), 150, 3);
+    CHECK(hit.edits == 0 && hit.end == 150);
+    CHECK(slot(spacer + SampleInfo::reverseComplement(barcode), 150, 3, true).edits == nanopore::no_match);
+    // A narrower window: a barcode starting at base 111 is outside the first 100 bases.
+    CHECK(slot(std::string(110, 'N') + barcode + spacer, 150, 0).edits == 0);
+    CHECK(slot(std::string(110, 'N') + barcode + spacer, 100, 0).edits > 4);
+    hit = slot(spacer + barcode + std::string(10, 'N'), 100, 2);
+    CHECK(hit.edits == 0 && hit.end == 90);
+    // A read that fits in the window is searched once, as the front.
+    CHECK(slot("NN" + barcode, 150, 0).edits == 0);
+    CHECK(slot("NN" + barcode, 150, 2).edits == nanopore::no_match);
+    // A short read longer than the window: the rear window is its last bases.
+    const std::string shorter = std::string(100, 'N') + barcode;  // 124 bases
+    CHECK(slot(shorter, 100, 0).edits > 4);
+    hit = slot(shorter, 100, 2);
+    CHECK(hit.edits == 0 && hit.end == 100);
+    // One deletion.
+    CHECK(slot(barcode.substr(0, 9) + barcode.substr(10) + spacer, 150, 0).edits == 1);
+}
+
 int main() {
     test_reverse_complement();
+    test_nanopore_distance();
+    test_nanopore_tag_slot();
     test_writer_single_end_plain();
     test_writer_paired_end_gzip();
     test_writer_multiple_records();

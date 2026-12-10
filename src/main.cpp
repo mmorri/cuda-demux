@@ -25,7 +25,17 @@ void print_usage() {
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
                  "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose]\n"
                  "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
-                 "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n";
+                 "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n"
+                 "       cuda-demux --nanopore --tag --input <FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
+                 "                  [--summary <JSON>] [--tag-reads <TSV>] [--forward-only] [--min-length N]\n"
+                 "                  [--barcode-edits N] [--device N] [--batch-size N] [--verbose]\n"
+                 "  --tag              report every barcode found on each read (several per read allowed);\n"
+                 "                     reads are counted, not rewritten. A FASTA header may carry window=N\n"
+                 "                     (1-150) to limit that barcode's search to the first and last N bases\n"
+                 "  --summary <JSON>   write the tagging counts to this file\n"
+                 "  --tag-reads <TSV>  write one row per barcode hit (reads without a hit are not listed)\n"
+                 "  --forward-only     with --tag, search the barcodes as given, not their reverse complements\n"
+                 "  --min-length N     with --tag, count reads shorter than N bases as skipped\n";
 }
 
 int number(const std::string& value, const char* name, int low, int high) {
@@ -54,7 +64,8 @@ int main(int argc, char* argv[]) {
         std::string input_folder;
         std::string samplesheet;
         std::string barcodes, opt_edits, model;
-        bool nanopore = false;
+        std::string summary, tag_reads, opt_min_length;
+        bool nanopore = false, tag = false, forward_only = false;
         std::string output_folder;
         bool gzip_output = false;
         std::string opt_gzip_level = "1";
@@ -69,6 +80,11 @@ int main(int argc, char* argv[]) {
             if (arg == "--input" && has_value) { input_folder = argv[++i]; }
             else if (arg == "--nanopore") { nanopore = true; }
             else if (arg == "--model" && has_value) { model = argv[++i]; }
+            else if (arg == "--tag") { tag = true; }
+            else if (arg == "--summary" && has_value) { summary = argv[++i]; }
+            else if (arg == "--tag-reads" && has_value) { tag_reads = argv[++i]; }
+            else if (arg == "--forward-only") { forward_only = true; }
+            else if (arg == "--min-length" && has_value) { opt_min_length = argv[++i]; }
             else if (arg == "--barcodes" && has_value) { barcodes = argv[++i]; }
             else if (arg == "--barcode-edits" && has_value) { opt_edits = argv[++i]; }
             else if (arg == "--samplesheet" && has_value) { samplesheet = argv[++i]; }
@@ -92,6 +108,35 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
         if (!nanopore && (!barcodes.empty() || !opt_edits.empty() || !model.empty()))
             throw std::runtime_error("--barcodes, --barcode-edits and --model require --nanopore");
+        if (!tag && (!summary.empty() || !tag_reads.empty() || forward_only || !opt_min_length.empty()))
+            throw std::runtime_error("--summary, --tag-reads, --forward-only and --min-length require --nanopore --tag");
+        if (tag) {
+            if (!nanopore) throw std::runtime_error("--tag requires --nanopore");
+            if (!output_folder.empty() || gzip_output || !model.empty())
+                throw std::runtime_error("--tag writes no reads: --output, --gzip and --model do not apply; "
+                                         "use --summary and --tag-reads");
+            if (input_folder.empty() || barcodes.empty()) {
+                print_usage();
+                return 1;
+            }
+            if (!opt_batch_size.empty()) setenv("CUDA_DEMUX_BATCH_SIZE", opt_batch_size.c_str(), 1);
+            if (!opt_device.empty()) setenv("CUDA_DEMUX_DEVICE", opt_device.c_str(), 1);
+            const char* verbose = std::getenv("CUDA_DEMUX_VERBOSE");
+            NanoporeTagOptions options;
+            options.input = input_folder;
+            options.barcodes = barcodes;
+            options.summary = summary;
+            options.reads_table = tag_reads;
+            options.max_edits = opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4);
+            options.batch_size = env_number("CUDA_DEMUX_BATCH_SIZE", 512, 1, 65535);
+            options.device = env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max());
+            options.min_length = opt_min_length.empty() ? 0
+                : number(opt_min_length, "--min-length", 0, std::numeric_limits<int>::max());
+            options.forward_only = forward_only;
+            options.verbose = verbose && verbose[0] && verbose[0] != '0';
+            tag_nanopore(options);
+            return 0;
+        }
         if (input_folder.empty() || output_folder.empty() || (nanopore ? barcodes.empty() : samplesheet.empty())) {
             print_usage();
             return 1;

@@ -7,3 +7,19 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
                     const std::string& output, bool gzip, int gzip_level,
                     int max_edits, int batch_size, int device, bool verbose,
                     const std::string& model);
+
+// Tagging: search every barcode independently, so that a read carrying several
+// (for example an adapter at each end) reports all of them. Reads stay in the
+// input; only counts and an optional per-read table are written.
+struct NanoporeTagOptions {
+    std::string input, barcodes;
+    std::string summary;      // JSON report path, optional
+    std::string reads_table;  // TSV with one row per hit, optional
+    int max_edits = 2;
+    int batch_size = 512;
+    int device = 0;
+    int min_length = 0;       // shorter reads are counted and left unsearched
+    bool forward_only = false;
+    bool verbose = false;
+};
+void tag_nanopore(const NanoporeTagOptions& options);

@@ -13,44 +13,6 @@ void check(cudaError_t result, const char* operation) {
     }
 }
 
-__host__ __device__ int base_index(char c) {
-    switch (c) {
-        case 'A': case 'a': return 0;
-        case 'C': case 'c': return 1;
-        case 'G': case 'g': return 2;
-        case 'T': case 't': return 3;
-        default: return 4;
-    }
-}
-
-struct Barcode {
-    uint64_t forward[5]{};
-    uint64_t reverse[5]{};
-    int length;
-};
-
-// Myers' bit-vector Levenshtein recurrence. The zero shifted into positive
-// below gives free leading text (alignment to any substring of this end).
-__device__ int distance(const char* text, int n, const uint64_t* masks, int length) {
-    uint64_t positive = ~uint64_t{0}, negative = 0;
-    const uint64_t last = uint64_t{1} << (length - 1);
-    int score = length, best = length;
-    for (int i = 0; i < n && best != 0; ++i) {
-        const uint64_t equal = masks[base_index(text[i])];
-        const uint64_t vertical = equal | negative;
-        const uint64_t horizontal = (((equal & positive) + positive) ^ positive) | equal;
-        uint64_t plus = negative | ~(horizontal | positive);
-        uint64_t minus = positive & horizontal;
-        score += ((plus & last) != 0) - ((minus & last) != 0);
-        best = min(best, score);
-        plus <<= 1;
-        minus <<= 1;
-        positive = minus | ~(vertical | plus);
-        negative = plus & vertical;
-    }
-    return best;
-}
-
 struct Hit {
     int score;
     int sample;  // -1 for no unique best hit
@@ -92,40 +54,56 @@ __global__ void match(const ReadEnds* reads, const Barcode* panel, int samples,
     }
 }
 
+// Tagging: one thread per (read, barcode, slot); no arbitration between barcodes.
+constexpr int tag_threads = 256;
+__global__ void tag_kernel(const ReadEnds* reads, const Barcode* panel, const int* windows,
+                    int samples, long long total, bool forward_only, TagSlot* result) {
+    const long long index = static_cast<long long>(blockIdx.x) * tag_threads + threadIdx.x;
+    if (index >= total) return;
+    const long long pair = index / tag_slots;
+    const int sample = static_cast<int>(pair % samples);
+    result[index] = tag_slot(reads[pair / samples], panel[sample], windows[sample],
+                             static_cast<int>(index % tag_slots), forward_only);
+}
+
 }  // namespace
 
 struct Matcher::Buffers {
     Barcode* panel = nullptr;
     ReadEnds* reads = nullptr;
     int* result = nullptr;
+    int* windows = nullptr;
+    TagSlot* slots = nullptr;
     int samples = 0;
+    int capacity = 0;
 
     ~Buffers() {
+        cudaFree(slots);
+        cudaFree(windows);
         cudaFree(result);
         cudaFree(reads);
         cudaFree(panel);
     }
 };
 
-Matcher::Matcher(const std::vector<std::string>& barcodes, int capacity, int device)
+Matcher::Matcher(const std::vector<std::string>& barcodes, int capacity, int device,
+                 const std::vector<int>& windows)
     : buffers_(std::make_unique<Buffers>()) {
     check(cudaSetDevice(device), "selecting Nanopore CUDA device");
     std::vector<Barcode> panel(barcodes.size());
-    for (size_t i = 0; i < panel.size(); ++i) {
-        auto& b = panel[i];
-        b.length = static_cast<int>(barcodes[i].size());
-        const auto reverse = SampleInfo::reverseComplement(barcodes[i]);
-        for (int j = 0; j < b.length; ++j) {
-            b.forward[base_index(barcodes[i][j])] |= uint64_t{1} << j;
-            b.reverse[base_index(reverse[j])] |= uint64_t{1} << j;
-        }
-    }
+    for (size_t i = 0; i < panel.size(); ++i) panel[i] = encode_barcode(barcodes[i]);
     buffers_->samples = static_cast<int>(panel.size());
+    buffers_->capacity = capacity;
     const size_t bytes = panel.size() * sizeof(Barcode);
     check(cudaMalloc(&buffers_->panel, bytes), "allocating barcode panel");
     check(cudaMemcpy(buffers_->panel, panel.data(), bytes, cudaMemcpyHostToDevice), "copying barcode panel");
     check(cudaMalloc(&buffers_->reads, capacity * sizeof(ReadEnds)), "allocating read ends");
     check(cudaMalloc(&buffers_->result, capacity * sizeof(int)), "allocating barcode assignments");
+    std::vector<int> search(panel.size(), end_window);
+    for (size_t i = 0; i < windows.size() && i < search.size(); ++i) search[i] = windows[i];
+    check(cudaMalloc(&buffers_->windows, search.size() * sizeof(int)), "allocating barcode windows");
+    check(cudaMemcpy(buffers_->windows, search.data(), search.size() * sizeof(int),
+                     cudaMemcpyHostToDevice), "copying barcode windows");
 }
 
 Matcher::~Matcher() = default;
@@ -140,6 +118,25 @@ std::vector<int> Matcher::classify(const std::vector<ReadEnds>& ends, int max_ed
     check(cudaMemcpy(result.data(), buffers_->result, result.size() * sizeof(int),
                      cudaMemcpyDeviceToHost), "reading barcode assignments");
     return result;
+}
+
+void Matcher::tag(const std::vector<ReadEnds>& ends, bool forward_only, std::vector<TagSlot>& slots) {
+    const size_t per_read = static_cast<size_t>(buffers_->samples) * tag_slots;
+    slots.resize(ends.size() * per_read);
+    if (ends.empty()) return;
+    if (!buffers_->slots) {
+        check(cudaMalloc(&buffers_->slots, buffers_->capacity * per_read * sizeof(TagSlot)),
+              "allocating barcode tags");
+    }
+    check(cudaMemcpy(buffers_->reads, ends.data(), ends.size() * sizeof(ReadEnds),
+                     cudaMemcpyHostToDevice), "copying read ends");
+    const long long total = static_cast<long long>(slots.size());
+    tag_kernel<<<static_cast<unsigned>((total + tag_threads - 1) / tag_threads), tag_threads>>>(
+        buffers_->reads, buffers_->panel, buffers_->windows, buffers_->samples, total,
+        forward_only, buffers_->slots);
+    check(cudaGetLastError(), "launching Nanopore barcode tagger");
+    check(cudaMemcpy(slots.data(), buffers_->slots, slots.size() * sizeof(TagSlot),
+                     cudaMemcpyDeviceToHost), "reading barcode tags");
 }
 
 }  // namespace nanopore

@@ -1,5 +1,6 @@
 """Exercise the Nanopore CLI. GPU tests use only generated reads."""
 import gzip
+import json
 import random
 import subprocess
 import sys
@@ -120,6 +121,100 @@ def gpu_tests(binary, root, allow_skip):
     check(list(failure_out.iterdir()) == [existing], "partial output after collision")
 
 
+def tag_tests(binary, root):
+    """--tag reports every barcode on a read; the default mode assigns at most one."""
+    # Two adapters that occur together on one read, and a shorter one searched
+    # in the first and last 100 bases only.
+    left = "ACACTCTTTCCCTACACGACGCTCTTCCGATCT"
+    right = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
+    short = "AAGCAGTGGTATCAACGCAGAGT"
+    panel = root / "tags.fa"
+    panel.write_text(f">left\n{left}\n>right 3' adapter\n{right}\n>short window=100 note\n{short}\n")
+    gap = "N" * 350
+    one_edit = left[:11] + "G" + left[12:]
+    cases = [
+        ("both", left + gap + right, [("left", "front", "forward", 0, 33), ("right", "rear", "forward", 0, 417)]),
+        ("near", "NNN" + left + "NNNNN" + right + gap,
+         [("left", "front", "forward", 0, 36), ("right", "front", "forward", 0, 75)]),
+        ("turned", gap + reverse(left).lower(), [("left", "rear", "reverse", 0, 383)]),
+        ("edit", one_edit + gap, [("left", "front", "forward", 1, 33)]),
+        ("outside", "N" * 110 + short + gap, []),
+        ("inside", "N" * 70 + short + gap, [("short", "front", "forward", 0, 93)]),
+        ("ends", left + gap + reverse(left),
+         [("left", "front", "forward", 0, 33), ("left", "rear", "reverse", 0, 416)]),
+        ("fits", "NN" + right, [("right", "front", "forward", 0, 36)]),
+        ("tail", "N" * 100 + short, [("short", "rear", "forward", 0, 123)]),
+        ("tiny", "AC", []),
+        ("none", gap, []),
+    ]
+    reads = root / "tagged.fastq"
+    reads.write_text("".join(record(name, seq) for name, seq, _ in cases))
+
+    def tag(*options):
+        return subprocess.run([binary, "--nanopore", "--tag", "--input", reads, "--barcodes", panel,
+                               *options], capture_output=True, text=True)
+
+    def table(edits=2, forward_only=False, min_length=0):
+        lines = ["read_id\tread_length\tbarcode\tend\torientation\tedits\tmatch_end"]
+        for name, seq, hits in cases:
+            for barcode, end, orientation, distance, position in hits:
+                if len(seq) >= min_length and distance <= edits and not (forward_only and orientation == "reverse"):
+                    lines.append(f"{name}\t{len(seq)}\t{barcode}\t{end}\t{orientation}\t{distance}\t{position}")
+        return "\n".join(lines) + "\n"
+
+    summary, rows = root / "tags.json", root / "tags.tsv"
+    result = tag("--summary", summary, "--tag-reads", rows, "--batch-size", "3")
+    check(result.returncode == 0, result.stderr)
+    check(result.stdout == "Nanopore reads: 11, tagged: 8, untagged: 3, multiple barcodes: 2; "
+                           "left: 5, right: 3, short: 2\n", result.stdout)
+    check(rows.read_text() == table(), rows.read_text())
+    report = json.loads(summary.read_text())
+    check((report["reads"], report["reads_tagged"], report["reads_untagged"], report["reads_skipped_short"],
+           report["reads_with_multiple_barcodes"]) == (11, 8, 3, 0, 2), "tag totals")
+    check(report["barcodes"][0] == {"name": "left", "length": 33, "window": 150, "reads": 5, "forward": 4,
+                                    "reverse": 2, "front": 4, "rear": 2, "reads_by_edits": [4, 1, 0]},
+          report["barcodes"][0])
+    check(report["barcodes"][2]["window"] == 100 and report["barcodes"][2]["reads"] == 2, "barcode window")
+    check(report["combinations"] == [{"barcodes": ["left"], "reads": 3},
+                                     {"barcodes": ["left", "right"], "reads": 2},
+                                     {"barcodes": ["right"], "reads": 1},
+                                     {"barcodes": ["short"], "reads": 2}], report["combinations"])
+    check(report["pairs"] == [{"barcodes": ["left", "right"], "reads": 2}], report["pairs"])
+
+    # Existing reports are kept, and a failed run leaves none behind.
+    result = tag("--summary", summary)
+    check(result.returncode != 0 and json.loads(summary.read_text()) == report, "summary overwritten")
+    for options, text in [(("--barcode-edits", "0"), table(edits=0)),
+                          (("--forward-only",), table(forward_only=True)),
+                          (("--min-length", "150"), table(min_length=150))]:
+        rows.unlink()
+        result = tag("--tag-reads", rows, *options)
+        check(result.returncode == 0 and rows.read_text() == text, f"{options}: {result.stderr}")
+    check("skipped (shorter than 150): 3" in result.stdout, result.stdout)
+
+    # The default mode still assigns one barcode per read: the reads carrying
+    # two different barcodes stay unclassified there.
+    out = root / "tag_demux"
+    result = run(binary, reads, panel, out)
+    check(result.returncode == 0, result.stderr)
+    unclassified = (out / "unclassified.fastq").read_text()
+    check("@both " in unclassified and "@near " in unclassified, "two barcodes assigned by default mode")
+    check("@outside " in (out / "short.fastq").read_text(), "window= applied outside --tag")
+
+    for options, error in [(("--output", root / "unused"), "--tag writes no reads"),
+                           (("--gzip",), "--tag writes no reads")]:
+        result = tag(*options)
+        check(result.returncode != 0 and error in result.stderr, result.stderr)
+    result = run(binary, reads, panel, root / "unused", "--forward-only")
+    check(result.returncode != 0 and "require --nanopore --tag" in result.stderr, result.stderr)
+    for header, error in [("short window=0", "window="), ("short window=151", "window="),
+                          ("short window=1x", "window="), ("short window=20", "shorter than the barcode")]:
+        panel.write_text(f">{header}\n{short}\n")
+        result = tag()
+        check(result.returncode != 0 and error in result.stderr, result.stderr)
+    check(not (root / "unused").exists(), "rejected options created output")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -127,3 +222,4 @@ if __name__ == "__main__":
             invalid_panels(sys.argv[1], root)
         else:
             gpu_tests(sys.argv[1], root, "--allow-no-gpu" in sys.argv)
+            tag_tests(sys.argv[1], root)

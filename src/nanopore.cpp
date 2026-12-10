@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -27,9 +31,12 @@ namespace {
 struct Panel {
     std::vector<std::string> names;
     std::vector<std::string> sequences;
+    std::vector<int> windows;  // tagging only; demultiplexing searches end_window bases
 };
 
-Panel load_panel(const fs::path& path, int max_edits) {
+// With tagging set, "window=N" in a header's description limits that barcode's
+// search to the first and last N bases. Demultiplexing ignores descriptions.
+Panel load_panel(const fs::path& path, int max_edits, bool tagging = false) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open barcode FASTA: " + path.string());
     Panel panel;
@@ -47,6 +54,17 @@ Panel load_panel(const fs::path& path, int max_edits) {
             }
             panel.names.push_back(name);
             panel.sequences.emplace_back();
+            panel.windows.push_back(nanopore::end_window);
+            std::istringstream words(tagging ? line.substr(name.size() + 1) : std::string());
+            for (std::string word; words >> word;) {
+                if (word.rfind("window=", 0) != 0) continue;
+                int window = 0;
+                const char* end = word.data() + word.size();
+                const auto parsed = std::from_chars(word.data() + 7, end, window);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || window < 1 || window > nanopore::end_window)
+                    throw std::runtime_error("window= must be an integer between 1 and 150: " + name);
+                panel.windows.back() = window;
+            }
         } else {
             if (panel.names.empty()) throw std::runtime_error("Expected a barcode FASTA header starting with '>'");
             auto& seq = panel.sequences.back();
@@ -67,6 +85,8 @@ Panel load_panel(const fs::path& path, int max_edits) {
         const auto& seq = panel.sequences[i];
         if (seq.size() <= static_cast<size_t>(max_edits))
             throw std::runtime_error("Barcode length must exceed --barcode-edits: " + panel.names[i]);
+        if (seq.size() > static_cast<size_t>(panel.windows[i]))
+            throw std::runtime_error("window= is shorter than the barcode: " + panel.names[i]);
         if (!sequences.insert(std::min(seq, SampleInfo::reverseComplement(seq))).second)
             throw std::runtime_error("Duplicate barcode sequence or reverse complement: " + panel.names[i]);
     }
@@ -182,6 +202,14 @@ public:
             if (gzputc(file_, '\n') < 0) write_error();
         }
     }
+    void text(const std::string& s) {
+        size_t offset = 0;
+        while (offset < s.size()) {
+            const int n = static_cast<int>(std::min<size_t>(s.size() - offset, 1u << 30));
+            if (gzwrite(file_, s.data() + offset, n) != n) write_error();
+            offset += n;
+        }
+    }
     void close() {
         int rc = gzclose(file_);
         file_ = nullptr;
@@ -274,4 +302,184 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     for (auto& w : writers) w->keep();
     std::cout << "Nanopore reads: " << total << ", classified: " << total - unclassified
               << ", unclassified: " << unclassified << '\n';
+}
+
+namespace {
+
+std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+        else if (c < 0x20) {
+            char buffer[8];
+            std::snprintf(buffer, sizeof buffer, "\\u%04x", c);
+            out += buffer;
+        } else out += static_cast<char>(c);
+    }
+    return out + '"';
+}
+
+struct TagCounts {
+    size_t reads = 0, forward = 0, reverse = 0, front = 0, rear = 0;
+    std::array<size_t, 5> edits{};  // reads by their best distance to this barcode
+};
+
+}  // namespace
+
+void tag_nanopore(const NanoporeTagOptions& o) {
+    const auto panel = load_panel(o.barcodes, o.max_edits, true);
+    if (fs::path(o.input).extension() == ".pod5")
+        throw std::runtime_error("--tag reads basecalled FASTQ; POD5 input is not supported in this mode");
+    const auto files = input_files(o.input);
+    const size_t samples = panel.names.size();
+    nanopore::Matcher matcher(panel.sequences, o.batch_size, o.device, panel.windows);
+
+    // Create both reports first, so a name collision fails before any work.
+    std::unique_ptr<Output> summary, table;
+    if (!o.summary.empty()) {
+        summary = std::make_unique<Output>(o.summary);
+        summary->open("wbT");
+    }
+    if (!o.reads_table.empty()) {
+        table = std::make_unique<Output>(o.reads_table);
+        table->open("wbT");
+        table->text("read_id\tread_length\tbarcode\tend\torientation\tedits\tmatch_end\n");
+    }
+
+    size_t total = 0, skipped = 0, tagged = 0, multiple = 0;
+    std::vector<TagCounts> counts(samples);
+    std::map<std::vector<size_t>, size_t> combinations;  // exact barcode set -> reads
+    std::vector<nanopore::ReadEnds> ends;
+    std::vector<std::string> ids;
+    std::vector<size_t> lengths;
+    std::vector<nanopore::TagSlot> slots;
+    std::string rows;
+    auto flush = [&] {
+        if (ends.empty()) return;
+        matcher.tag(ends, o.forward_only, slots);
+        std::vector<size_t> found;
+        for (size_t r = 0; r < ends.size(); ++r) {
+            found.clear();
+            for (size_t b = 0; b < samples; ++b) {
+                const nanopore::TagSlot* slot = &slots[(r * samples + b) * nanopore::tag_slots];
+                int best = nanopore::no_match;
+                bool hit[nanopore::tag_slots];
+                for (int k = 0; k < nanopore::tag_slots; ++k) {
+                    hit[k] = slot[k].edits <= o.max_edits;
+                    if (!hit[k]) continue;
+                    best = std::min<int>(best, slot[k].edits);
+                    if (!table) continue;
+                    // Read coordinate of the last matched base. The rear window
+                    // is the last window[b] bases of the read.
+                    const size_t end = (k & 2) ? lengths[r] - panel.windows[b] + slot[k].end : slot[k].end;
+                    rows += ids[r];
+                    rows += '\t' + std::to_string(lengths[r]) + '\t' + panel.names[b] +
+                            ((k & 2) ? "\trear" : "\tfront") + ((k & 1) ? "\treverse\t" : "\tforward\t") +
+                            std::to_string(slot[k].edits) + '\t' + std::to_string(end) + '\n';
+                }
+                if (best == nanopore::no_match) continue;
+                found.push_back(b);
+                auto& c = counts[b];
+                ++c.reads;
+                c.forward += hit[0] || hit[2];
+                c.reverse += hit[1] || hit[3];
+                c.front += hit[0] || hit[1];
+                c.rear += hit[2] || hit[3];
+                ++c.edits[best];
+            }
+            if (found.empty()) continue;
+            ++tagged;
+            multiple += found.size() > 1;
+            ++combinations[found];
+        }
+        if (table) {
+            table->text(rows);
+            rows.clear();
+        }
+        ends.clear();
+        ids.clear();
+        lengths.clear();
+    };
+
+    for (const auto& path : files) {
+        if (o.verbose) std::cerr << "Reading " << path << '\n';
+        FastqInput stream(path, gzopen(path.c_str(), "rb"));
+        Record read;
+        while (stream.next(read)) {
+            ++total;
+            const auto& seq = read.sequence;
+            if (seq.size() < static_cast<size_t>(o.min_length)) {
+                ++skipped;
+                continue;
+            }
+            ends.emplace_back();
+            auto& e = ends.back();
+            e.length = static_cast<int>(std::min<size_t>(seq.size(), nanopore::end_window));
+            e.has_separate_rear = seq.size() > nanopore::end_window;
+            seq.copy(e.front, e.length);
+            if (e.has_separate_rear) seq.copy(e.rear, e.length, seq.size() - e.length);
+            lengths.push_back(seq.size());
+            if (table) ids.push_back(read.header.substr(1, read.header.find_first_of(" \t", 1) - 1));
+            if (ends.size() == static_cast<size_t>(o.batch_size)) flush();
+        }
+    }
+    flush();
+
+    if (summary) {
+        std::ostringstream json;
+        json << "{\n  \"mode\": \"tag\",\n  \"input\": " << json_string(o.input)
+             << ",\n  \"barcode_edits\": " << o.max_edits
+             << ",\n  \"orientations\": \"" << (o.forward_only ? "forward" : "both")
+             << "\",\n  \"min_length\": " << o.min_length
+             << ",\n  \"reads\": " << total
+             << ",\n  \"reads_skipped_short\": " << skipped
+             << ",\n  \"reads_tagged\": " << tagged
+             << ",\n  \"reads_untagged\": " << total - skipped - tagged
+             << ",\n  \"reads_with_multiple_barcodes\": " << multiple
+             << ",\n  \"barcodes\": [";
+        for (size_t b = 0; b < samples; ++b) {
+            const auto& c = counts[b];
+            json << (b ? "," : "") << "\n    {\"name\": " << json_string(panel.names[b])
+                 << ", \"length\": " << panel.sequences[b].size() << ", \"window\": " << panel.windows[b]
+                 << ", \"reads\": " << c.reads << ", \"forward\": " << c.forward
+                 << ", \"reverse\": " << c.reverse << ", \"front\": " << c.front
+                 << ", \"rear\": " << c.rear << ", \"reads_by_edits\": [";
+            for (int e = 0; e <= o.max_edits; ++e) json << (e ? ", " : "") << c.edits[e];
+            json << "]}";
+        }
+        // Reads by the exact set of barcodes they carry, then by each pair
+        // they carry at least (two different barcodes on one read).
+        json << "\n  ],\n  \"combinations\": [";
+        std::map<std::pair<size_t, size_t>, size_t> pairs;
+        bool first = true;
+        for (const auto& [members, reads] : combinations) {
+            json << (first ? "" : ",") << "\n    {\"barcodes\": [";
+            first = false;
+            for (size_t i = 0; i < members.size(); ++i) {
+                json << (i ? ", " : "") << json_string(panel.names[members[i]]);
+                for (size_t j = i + 1; j < members.size(); ++j) pairs[{members[i], members[j]}] += reads;
+            }
+            json << "], \"reads\": " << reads << "}";
+        }
+        json << "\n  ],\n  \"pairs\": [";
+        first = true;
+        for (const auto& [pair, reads] : pairs) {
+            json << (first ? "" : ",") << "\n    {\"barcodes\": [" << json_string(panel.names[pair.first]) << ", "
+                 << json_string(panel.names[pair.second]) << "], \"reads\": " << reads << "}";
+            first = false;
+        }
+        json << "\n  ]\n}\n";
+        summary->text(json.str());
+    }
+    for (auto* report : {summary.get(), table.get()}) if (report) report->close();
+    for (auto* report : {summary.get(), table.get()}) if (report) report->keep();
+
+    std::cout << "Nanopore reads: " << total << ", tagged: " << tagged
+              << ", untagged: " << total - skipped - tagged;
+    if (o.min_length > 0) std::cout << ", skipped (shorter than " << o.min_length << "): " << skipped;
+    std::cout << ", multiple barcodes: " << multiple;
+    if (samples <= 12) {
+        for (size_t b = 0; b < samples; ++b) std::cout << (b ? ", " : "; ") << panel.names[b] << ": " << counts[b].reads;
+    }
+    std::cout << '\n';
 }

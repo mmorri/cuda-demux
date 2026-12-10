@@ -137,6 +137,45 @@ For untrimmed four-line FASTQ, use the same barcode FASTA and omit `--model`.
   to the GPU. Use `--batch-size N` and `--device N` to select the read cap
   and CUDA device.
 
+### Tagging: several barcodes per read
+
+Demultiplexing assigns at most one barcode to a read, so a read that carries
+two different sequences of the panel (for example a library adapter at each
+end) goes to `unclassified`. `--tag` reports instead every panel sequence found
+on every read. Reads are counted and stay in the input; no FASTQ is written.
+
+```bash
+./build-orin/cuda-demux --nanopore --tag --input fastq_pass/ --barcodes adapters.fa \
+  --summary tags.json --tag-reads tags.tsv
+```
+
+- Each FASTA entry is searched on its own in the first and last bases of the
+  read, forward and reverse-complemented, within `--barcode-edits` (0–4,
+  default 2). The window is 150 bases. A header may carry `window=N` (1–150)
+  to narrow it for that entry, e.g. `>primer window=100`. Demultiplexing
+  ignores this attribute. A read no longer than the window is searched once
+  and reported as `front`.
+- `--forward-only` searches the sequences as written only. `--min-length N`
+  counts shorter reads as skipped and leaves them unsearched.
+- There is no arbitration between entries. If two entries match the same
+  place within the threshold, both are reported, each with its own edit
+  distance; the consumer decides. A read with the same entry at both ends
+  counts once for that entry.
+- Standard output is one line: reads, tagged (at least one entry), untagged,
+  reads with more than one entry and, for panels of up to 12 entries, the
+  reads per entry.
+- `--summary <JSON>`: the same totals, and per entry the reads carrying it,
+  split by orientation (`forward`, `reverse`), end (`front`, `rear`) and best
+  edit distance (`reads_by_edits`). `combinations` counts reads by the exact
+  set of entries they carry; `pairs` counts reads carrying at least both
+  entries of a pair, e.g. both adapters of a fully tagged fragment.
+- `--tag-reads <TSV>`: one row per hit with read ID, read length, entry, end,
+  orientation, edit distance and `match_end`, the 1-based read position of the
+  last base of the leftmost best match in that window. Reads without a hit are
+  not listed. Rows follow input order, then panel order.
+- Existing report files are protected, as FASTQ outputs are. POD5 input is not
+  supported in this mode.
+
 ### Reference validation
 
 The POD5 acceptance test downloads checksum-pinned models and fixtures into
