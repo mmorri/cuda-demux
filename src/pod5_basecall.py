@@ -6,11 +6,17 @@ share a batch: every layer is told each window's length, so padding never
 reaches a real frame. The archive digest identifies both the weights and
 their configuration.
 """
+import sys
+
+# "python3 -c" puts the caller's working directory first on the import path.
+# Drop it, so that a file such as ./tempfile.py there cannot replace a module.
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+
 import hashlib
 import io
 import math
 import os
-import sys
 import tempfile
 import zipfile
 from collections import OrderedDict, deque
