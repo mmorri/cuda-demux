@@ -46,6 +46,16 @@ STAY = 2.0  # blank_score of the published CRF models
 DEFAULT_BATCH = 512
 # Windows per encoder pass. Larger passes were no faster on Orin and need more memory.
 ENCODE_BATCH = 128
+# Phred values observed on Lambda control DNA for each uncapped quality
+# estimate of the 5 kHz model, from 0 up; larger estimates use the last entry.
+# A called base counts as wrong when it is mismatched or inserted against the
+# reference. Fitted on one MinION run and checked on a run from another flow
+# cell.
+CALIBRATION = {"8c9c7f1da3fe09481f2bde3442cba3c550c7bb8d306aa7854b06739c8987de20": (
+    3, 3, 3, 4, 4, 5, 5, 5, 6, 6, 7, 8, 8, 8, 9, 9, 10, 10, 11, 11,
+    11, 12, 12, 13, 14, 14, 15, 15, 16, 16, 17, 19, 19, 20, 20, 21, 22, 23, 25, 25,
+    26, 26, 28, 28, 29, 30, 30, 30, 31, 32, 33, 33, 33, 33, 35,
+)}
 
 
 class TimeMajor(nn.Module):
@@ -197,11 +207,14 @@ def decode(scores, lengths, begin, end):
     return [(called[emitted[:, n], n], errors[emitted[:, n], n]) for n in range(count)]
 
 
-def fastq_strings(called, errors):
-    """Bases and Phred+33 qualities of one window, capped at Q40."""
-    q = np.rint(-10 * np.log10(np.maximum(errors, 1e-4)))
-    return (np.frombuffer(b"ACGT", dtype=np.uint8)[called].tobytes().decode(),
-            (np.minimum(40, q).astype(np.uint8) + 33).tobytes().decode())
+def fastq_strings(called, errors, table=None):
+    """Bases and Phred+33 qualities of one window: capped at Q40, or looked up in a calibration table."""
+    if table is None:
+        q = np.minimum(40, np.rint(-10 * np.log10(np.maximum(errors, 1e-4)))).astype(np.uint8)
+    else:
+        raw = np.rint(-10 * np.log10(np.maximum(errors, 1e-9))).astype(np.int64)
+        q = np.asarray(table, dtype=np.uint8)[np.minimum(raw, len(table) - 1)]
+    return np.frombuffer(b"ACGT", dtype=np.uint8)[called].tobytes().decode(), (q + 33).tobytes().decode()
 
 
 def windows(read, stride, config):
@@ -249,12 +262,12 @@ def score_batch(batch, net, device, config):
 
 
 @torch.inference_mode()
-def call_batch(batch, net, device, config):
+def call_batch(batch, net, device, config, table=None):
     """Call a list of (window, begin, end). Returns (sequence, quality) per window."""
     scores, lengths = score_batch(batch, net, device, config)
     begin = torch.tensor([b for _, b, _ in batch], device=device)
     end = torch.tensor([e for _, _, e in batch], device=device)
-    return [fastq_strings(*call) for call in decode(scores, lengths, begin, end)]
+    return [fastq_strings(*call, table) for call in decode(scores, lengths, begin, end)]
 
 
 def out_of_memory(exc):
@@ -270,6 +283,20 @@ def batch_limit():
     if not text.isdigit() or int(text) < 1:
         raise ValueError(f"CUDA_DEMUX_CALL_BATCH must be a positive whole number, not '{text}'")
     return int(text)
+
+
+def quality_table(model):
+    """None for the uncalibrated estimates, or the calibration table of this model archive."""
+    choice = os.environ.get("CUDA_DEMUX_CALL_QUALITY", "estimate")
+    if choice == "estimate":
+        return None
+    if choice != "calibrated":
+        raise ValueError(f"CUDA_DEMUX_CALL_QUALITY must be 'estimate' or 'calibrated', not '{choice}'")
+    with open(model, "rb") as file:
+        digest = hashlib.sha256(file.read()).hexdigest()
+    if digest not in CALIBRATION:
+        raise ValueError("Calibrated qualities are available for the 5 kHz model (HAC v4.3.0) only")
+    return CALIBRATION[digest]
 
 
 def check_chemistry(info, rate):
@@ -291,6 +318,7 @@ def main(path, model, device_number):
     if not files:
         raise ValueError(f"No POD5 files in {path}")
     limit = batch_limit()
+    table = quality_table(model)
     device = torch.device("cuda", int(device_number))
     net, name, rate, stride, config = load_model(model, device)
     reads = skipped = 0
@@ -302,7 +330,7 @@ def main(path, model, device_number):
         while len(batch) >= limit or (final and batch):
             head = batch[:limit]
             try:
-                calls = call_batch([w[2:] for w in head], net, device, config)
+                calls = call_batch([w[2:] for w in head], net, device, config, table)
             except RuntimeError as exc:
                 if not out_of_memory(exc):
                     raise

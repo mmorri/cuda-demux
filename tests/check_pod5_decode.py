@@ -5,6 +5,7 @@
    differ by one where the estimate sits on a rounding boundary.
 2. encode() must give every window of a padded batch the scores that the
    network gives that window alone.
+3. Quality strings: the cap at Q40, and the calibration tables.
 
 Runs on the CPU in a few seconds. Pass --device cuda:0 to repeat it on a GPU.
 """
@@ -135,10 +136,22 @@ def check_encode(device, rng):
               f"largest score difference {worst:.1e}")
 
 
+def check_quality():
+    called = np.zeros(5, dtype=np.uint8)
+    errors = np.array([0.9, 0.1, 1e-3, 1e-5, 1e-12])
+    assert caller.fastq_strings(called, errors)[1] == "".join(chr(33 + q) for q in (0, 10, 30, 40, 40))
+    for table in caller.CALIBRATION.values():
+        assert list(table) == sorted(table) and table[0] > 0 and table[-1] < 60
+        quality = caller.fastq_strings(called, errors, table)[1]
+        assert [ord(q) - 33 for q in quality] == [table[0], table[10], table[30], table[50], table[-1]]
+    print("quality: capped estimates and calibration tables are consistent")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="cpu")
     device = torch.device(parser.parse_args().device)
     check_decode(device, np.random.default_rng(1))
     check_encode(device, np.random.default_rng(2))
+    check_quality()
     print("ok")

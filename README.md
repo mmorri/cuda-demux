@@ -114,8 +114,19 @@ place of some scores and, with them, a few bases in a hundred thousand.
 
 Each FASTQ record carries the POD5 read UUID, run ID, channel and model.
 Quality characters estimate substitution confidence conditional on a base
-being emitted. These estimates have not been calibrated against empirical
-read error rates. Reads with no called bases are skipped and counted on stderr.
+being emitted. By default the estimates are written as they are, capped at
+Q40, and they are too high: on the 14 reference reads of the acceptance test,
+bases written at Q40 are wrong 59 times in 25,943 (Q26), and those written
+at Q30 are right as often as Q19 would predict.
+
+`--calibrated-quality` writes instead, for each estimate, the Phred value
+observed on Lambda control DNA, between Q3 and Q35. It is available for the
+5 kHz model only. The table was fitted on the control reads of one MinION run
+and checked on a run from another flow cell, where calibrated and observed
+values agreed to about one unit. A called base counts as wrong when it is
+mismatched or inserted against the reference; missing bases are not counted.
+Check the table against your own control reads before filtering on it. Reads
+with no called bases are skipped and counted on stderr.
 
 ### Already-basecalled FASTQ
 
