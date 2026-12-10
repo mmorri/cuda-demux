@@ -1,6 +1,6 @@
 # CUDA-Demux
 
-**CUDA-Demux** is a high-performance, GPU-accelerated tool for demultiplexing Illumina sequencing data from BCL/CBCL format to FASTQ files. It leverages CUDA for fast barcode matching and parallel processing.
+**CUDA-Demux** demultiplexes Illumina BCL/CBCL runs and basecalled Oxford Nanopore DNA FASTQ reads on NVIDIA GPUs. Both modes produce per-sample FASTQ files.
 
 ## Features
 - **GPU Acceleration**: Fast barcode matching using CUDA kernels
@@ -50,7 +50,62 @@ The code is hosted on GitHub at: [https://github.com/mmorri/cuda-demux](https://
    ls cuda-demux
    ```
 
-## Usage
+## Nanopore FASTQ on NVIDIA Jetson Orin
+
+Build on the Orin under JetPack with the CUDA toolkit, a C++17 compiler, CMake,
+zlib, OpenMP and TinyXML2 installed. From the repository root, select Orin's
+compute capability 8.7. [NVIDIA GPU compute capabilities](https://developer.nvidia.com/cuda/gpus)
+
+```bash
+cmake -S . -B build-orin -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=87
+cmake --build build-orin --parallel 2
+```
+
+Start with untrimmed, basecalled four-line DNA FASTQ. For POD5 or FAST5 signal
+data, basecall first and retain the barcode sequences. Dorado's `--no-trim`
+option preserves them. [Dorado read trimming](https://software-docs.nanoporetech.com/dorado/latest/basecaller/read_trimming/)
+
+Create a barcode FASTA with one entry per sample in the pool. Use the sequence
+from your kit and the desired output name as the first word of each header.
+For example, a native barcoding run using only NB01 and NB02 would use the
+following `barcodes.fa`. [Oxford Nanopore barcode sequences](https://nanoporetech.com/document/chemistry-technical-document)
+
+```fasta
+>NB01
+CACAAAGACACCGACAACTTTCTT
+>NB02
+ACAGACGACTACAAACGGAATCGA
+```
+
+```bash
+./build-orin/cuda-demux --nanopore --input fastq_pass/ --barcodes barcodes.fa \
+  --output demultiplexed/ --gzip
+```
+
+- `--input` accepts one plain or gzipped FASTQ, or a directory containing
+  `.fastq`, `.fq`, `.fastq.gz` or `.fq.gz` files at its top level. Files are
+  processed in filename order.
+- The GPU searches the first and last 150 bases for each barcode in both
+  orientations. A substitution, insertion or deletion costs one edit.
+  `--barcode-edits N` sets the maximum per barcode (0–4, default 2).
+  A unique best match at one end is sufficient. Ties within the threshold,
+  conflicting end assignments and reads without a match go to `unclassified`.
+  The matcher uses barcode sequence alone and supports single barcodes of up to
+  64 A/C/G/T bases per sample.
+- Outputs are `<FASTA_ID>.fastq[.gz]` and `unclassified.fastq[.gz]`. The
+  header (including read ID and metadata), sequence, separator, and qualities
+  are preserved in input order within each file. Select a fresh output path
+  for each run. Existing FASTQ files with the same names are protected.
+- Batches default to 512 reads with an 8 MiB FASTQ data budget. A read larger
+  than the budget is processed individually. Only the end windows are sent
+  to the GPU. Use `--batch-size N` and `--device N` to select the read cap
+  and CUDA device.
+
+To run the hardware check after building on Orin, run
+`python3 tests/test_nanopore.py ./build-orin/cuda-demux` from the repository root.
+
+## Illumina usage
 
 ```bash
 ./cuda-demux --input <RUN_FOLDER> --samplesheet <SAMPLESHEET.CSV> --output <OUTPUT_FOLDER> [--gzip]
@@ -96,7 +151,7 @@ instrument-name heuristic from `RunParameters.xml`; `CUDA_DEMUX_I5_RC=0|1` overr
   --output /path/to/output
 ```
 
-## Input Requirements
+## Illumina input requirements
 
 ### Run Folder Structure
 The tool expects a standard Illumina run folder structure:
@@ -167,13 +222,13 @@ difference being compression time (7.6 s vs 4.7 s).
 4. Host: reads grouped by sample, formatted and compressed in parallel, written in
    cluster order.
 
-## Limitations
+## Illumina limitations
 
 - The whole lane (PF clusters × cycles, one byte each) is held in host RAM while demuxing
 - Requires sufficient GPU memory for barcode matching; batch size adapts to free memory
 - Reads are named by ordinal, not by tile/x/y coordinates
 
-## GPU Memory Sizing and Batching
+## Illumina GPU memory sizing and batching
 
 The batch size (clusters per GPU pass) is derived from free device memory
 (`cudaMemGetInfo`, or a 2 GiB assumption if unavailable) times a working fraction, capped

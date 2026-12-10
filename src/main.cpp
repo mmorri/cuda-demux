@@ -1,13 +1,17 @@
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
 #include "bcl_parser.h"
 #include "demux.h"
 #include "fastq_writer.h"
+#include "nanopore.h"
 
 namespace {
 
@@ -16,7 +20,26 @@ void print_usage() {
                  "  [--gzip] [--gzip-level N]        gzip FASTQ output (level 1-9, default 1)\n"
                  "  [--barcode-mismatches N]         mismatches allowed per index (0-4, default 1)\n"
                  "  [--batch-size N] [--gpu-mem-fraction F] [--device N]\n"
-                 "  [--verbose]\n";
+                 "  [--verbose]\n"
+                 "       cuda-demux --nanopore --input <FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
+                 "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
+                 "                  [--gzip] [--gzip-level N] [--verbose]\n"
+                 "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n";
+}
+
+int number(const std::string& value, const char* name, int low, int high) {
+    int n;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || n < low || n > high)
+        throw std::runtime_error(std::string(name) + " must be an integer between " +
+                                 std::to_string(low) + " and " + std::to_string(high));
+    return n;
+}
+
+int env_number(const char* name, int fallback, int low, int high) {
+    const char* value = std::getenv(name);
+    return value ? number(value, name, low, high) : fallback;
 }
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {
@@ -29,9 +52,11 @@ int main(int argc, char* argv[]) {
     try {
         std::string input_folder;
         std::string samplesheet;
+        std::string barcodes, opt_edits;
+        bool nanopore = false;
         std::string output_folder;
         bool gzip_output = false;
-        int gzip_level = 1;
+        std::string opt_gzip_level = "1";
         std::string opt_batch_size;
         std::string opt_mem_fraction;
         std::string opt_device;
@@ -41,10 +66,13 @@ int main(int argc, char* argv[]) {
             std::string arg = argv[i];
             const bool has_value = (i + 1 < argc);
             if (arg == "--input" && has_value) { input_folder = argv[++i]; }
+            else if (arg == "--nanopore") { nanopore = true; }
+            else if (arg == "--barcodes" && has_value) { barcodes = argv[++i]; }
+            else if (arg == "--barcode-edits" && has_value) { opt_edits = argv[++i]; }
             else if (arg == "--samplesheet" && has_value) { samplesheet = argv[++i]; }
             else if (arg == "--output" && has_value) { output_folder = argv[++i]; }
             else if (arg == "--gzip") { gzip_output = true; }
-            else if (arg == "--gzip-level" && has_value) { gzip_output = true; gzip_level = std::stoi(argv[++i]); }
+            else if (arg == "--gzip-level" && has_value) { gzip_output = true; opt_gzip_level = argv[++i]; }
             else if (arg == "--barcode-mismatches" && has_value) { opt_mismatches = argv[++i]; }
             else if (arg == "--batch-size" && has_value) { opt_batch_size = argv[++i]; }
             else if (arg == "--gpu-mem-fraction" && has_value) { opt_mem_fraction = argv[++i]; }
@@ -58,7 +86,11 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
         }
-        if (input_folder.empty() || samplesheet.empty() || output_folder.empty()) {
+        if (nanopore && (!samplesheet.empty() || !opt_mismatches.empty() || !opt_mem_fraction.empty()))
+            throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
+        if (!nanopore && (!barcodes.empty() || !opt_edits.empty()))
+            throw std::runtime_error("--barcodes and --barcode-edits require --nanopore");
+        if (input_folder.empty() || output_folder.empty() || (nanopore ? barcodes.empty() : samplesheet.empty())) {
             print_usage();
             return 1;
         }
@@ -67,10 +99,21 @@ int main(int argc, char* argv[]) {
         if (!opt_device.empty()) setenv("CUDA_DEMUX_DEVICE", opt_device.c_str(), 1);
         if (!opt_mismatches.empty()) setenv("CUDA_DEMUX_MISMATCHES", opt_mismatches.c_str(), 1);
 
+        if (nanopore) {
+            const char* verbose = std::getenv("CUDA_DEMUX_VERBOSE");
+            demux_nanopore(input_folder, barcodes, output_folder, gzip_output,
+                           number(opt_gzip_level, "--gzip-level", 1, 9),
+                           opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4),
+                           env_number("CUDA_DEMUX_BATCH_SIZE", 512, 1, 65535),
+                           env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max()),
+                           verbose && verbose[0] && verbose[0] != '0');
+            return 0;
+        }
+
         const auto t_start = std::chrono::steady_clock::now();
         const RunLayout run = parse_run_layout(input_folder);
 
-        FastqWriter writer(output_folder, gzip_output, gzip_level);
+        FastqWriter writer(output_folder, gzip_output, std::stoi(opt_gzip_level));
         Demuxer demuxer(run, samplesheet, writer);
 
         // One lane at a time: parse, demux, release.

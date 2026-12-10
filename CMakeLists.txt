@@ -1,10 +1,20 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.16...3.18)
 
 find_program(HOST_CXX_14 NAMES g++-14)
 if(HOST_CXX_14 AND EXISTS "${HOST_CXX_14}" AND NOT DEFINED CMAKE_CXX_COMPILER)
   set(CMAKE_CXX_COMPILER "${HOST_CXX_14}" CACHE FILEPATH "" FORCE)
   set(CMAKE_CUDA_HOST_COMPILER "${HOST_CXX_14}")
   message(STATUS "Using host C++ compiler and CUDA host compiler: ${HOST_CXX_14}")
+endif()
+
+# Set the project default before CUDA initialization so a caller can select a
+# single target (e.g. 87 on Jetson Orin) with CMAKE_CUDA_ARCHITECTURES.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  if(NOT "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}" CACHE STRING "CUDA architectures")
+  elseif(CMAKE_VERSION VERSION_GREATER_EQUAL 3.18)
+    set(CMAKE_CUDA_ARCHITECTURES "80;86;87;89" CACHE STRING "CUDA architectures")
+  endif()
 endif()
 
 project(cuda-demux LANGUAGES CXX CUDA)
@@ -94,9 +104,22 @@ include_directories(${PROJECT_SOURCE_DIR}/include)
 # CUDA flags
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -allow-unsupported-compiler -Wno-deprecated-gpu-targets")
 
+# Older JetPack distributions ship CMake 3.16, before the architectures
+# property existed. Preserve nvcc's default there unless a target is requested.
+if(CMAKE_VERSION VERSION_LESS 3.18)
+  foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if(NOT arch MATCHES "^[0-9]+$")
+      message(FATAL_ERROR "CMake 3.16/3.17 requires numeric CUDA architectures (e.g. 87)")
+    endif()
+    string(APPEND CMAKE_CUDA_FLAGS " -gencode=arch=compute_${arch},code=sm_${arch}")
+  endforeach()
+endif()
+
 # Add the source files
 add_executable(cuda-demux
     src/main.cpp
+    src/nanopore.cpp
+    src/nanopore_match.cu
     src/demux.cu
     src/bcl_parser.cpp
     src/bcl_parser_cuda.cu
@@ -107,7 +130,6 @@ add_executable(cuda-demux
 # Set CUDA properties
 set_target_properties(cuda-demux PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
-    CUDA_ARCHITECTURES "80;86;89"
 )
 # nvcc does not forward OpenMP flags to its host compiler by itself; the .cu
 # files use OpenMP for host-side staging.
@@ -144,4 +166,12 @@ if(BUILD_TESTING)
       target_link_libraries(cuda-demux-unit-tests PRIVATE ${LIBDEFLATE_TARGET})
     endif()
     add_test(NAME cuda-demux-unit-tests COMMAND cuda-demux-unit-tests)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME nanopore-input-validation COMMAND ${Python3_EXECUTABLE}
+                 ${PROJECT_SOURCE_DIR}/tests/test_nanopore.py $<TARGET_FILE:cuda-demux> --validate)
+        add_test(NAME nanopore-gpu COMMAND ${Python3_EXECUTABLE}
+                 ${PROJECT_SOURCE_DIR}/tests/test_nanopore.py $<TARGET_FILE:cuda-demux> --allow-no-gpu)
+        set_tests_properties(nanopore-gpu PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
