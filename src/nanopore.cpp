@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -73,14 +74,20 @@ Panel load_panel(const fs::path& path, int max_edits) {
     return panel;
 }
 
+bool is_fastq_path(const fs::path& path) {
+    auto name = path.filename().string();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+    fs::path lower(name);
+    if (lower.extension() == ".gz") lower = lower.stem();
+    return lower.extension() == ".fastq" || lower.extension() == ".fq";
+}
+
 std::vector<fs::path> input_files(const fs::path& input) {
     if (fs::is_regular_file(input)) return {input};
     if (!fs::is_directory(input)) throw std::runtime_error("Cannot open FASTQ input: " + input.string());
     std::vector<fs::path> files;
     for (const auto& entry : fs::directory_iterator(input)) {
-        auto path = entry.path();
-        if (path.extension() == ".gz") path = path.stem();
-        if ((path.extension() == ".fastq" || path.extension() == ".fq") && entry.is_regular_file())
+        if (is_fastq_path(entry.path()) && entry.is_regular_file())
             files.push_back(entry.path());
     }
     if (files.empty()) throw std::runtime_error("No FASTQ files in " + input.string() + "; for POD5, supply --model");
@@ -91,6 +98,11 @@ std::vector<fs::path> input_files(const fs::path& input) {
 struct Record {
     std::string header, sequence, plus, quality;
     size_t bytes() const { return header.size() + sequence.size() + plus.size() + quality.size() + 4; }
+};
+
+class FastqInputError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 // zlib transparently reads gzip members and plain files. Scan chunks so an
@@ -108,7 +120,7 @@ public:
         if (r.header.size() < 2 || r.header[0] != '@' ||
             !line(r.sequence) || r.sequence.empty() || !line(r.plus) || r.plus.empty() || r.plus[0] != '+' ||
             !line(r.quality) || r.quality.size() != r.sequence.size()) {
-            throw std::runtime_error("Invalid four-line FASTQ record " + std::to_string(record_) + " in " + path_);
+            throw FastqInputError("Invalid four-line FASTQ record " + std::to_string(record_) + " in " + path_);
         }
         return true;
     }
@@ -123,7 +135,7 @@ private:
                     int err;
                     const char* message = gzerror(file_, &err);
                     if (n < 0 || (err != Z_OK && err != Z_STREAM_END))
-                        throw std::runtime_error("Reading " + path_ + ": " + message);
+                        throw FastqInputError("Reading " + path_ + ": " + message);
                     if (s.empty()) return false;
                     break;
                 }
@@ -205,6 +217,8 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     const auto panel = load_panel(barcodes, max_edits);
     if (model.empty() && fs::path(input).extension() == ".pod5")
         throw std::runtime_error("Raw POD5 input needs a basecalling model; supply --model <HAC_MODEL.zip>");
+    if (!model.empty() && fs::is_regular_file(input) && is_fastq_path(input))
+        throw std::runtime_error("--model expects POD5 input. Omit --model to demultiplex FASTQ.");
     const auto files = model.empty() ? input_files(input) : std::vector<fs::path>{};
     if (fs::is_directory(input) && fs::exists(output) && fs::equivalent(input, output))
         throw std::runtime_error("Choose an output directory distinct from the FASTQ input directory");
@@ -265,8 +279,15 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
         }
     } else {
         Pod5Input caller(input, model, device);
-        FastqInput stream(input, caller.take_stream());
-        process_stream(stream);
+        try {
+            FastqInput stream("POD5 worker output", caller.take_stream());
+            process_stream(stream);
+        } catch (const FastqInputError& e) {
+            // The read end is closed before waiting, so a malformed producer
+            // cannot block here trying to fill a pipe nobody is reading.
+            caller.finish(e.what());
+            throw;
+        }
         caller.finish();  // EOF alone also occurs if inference fails mid-run.
     }
     flush();

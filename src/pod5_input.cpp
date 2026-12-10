@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -15,7 +16,9 @@ extern char** environ;
 
 Pod5Input::Pod5Input(const std::string& input, const std::string& model, int device) {
     const std::string index = std::to_string(device);
-    const char* argv[] = {"python3", "-c", pod5_script, input.c_str(), model.c_str(), index.c_str(), pod5_ptx, nullptr};
+    const char* python = std::getenv("CUDA_DEMUX_PYTHON");
+    if (!python || !*python) python = "python3";
+    const char* argv[] = {python, "-c", pod5_script, input.c_str(), model.c_str(), index.c_str(), pod5_ptx, nullptr};
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0)
         throw std::runtime_error("Cannot open basecaller pipe: " + std::string(std::strerror(errno)));
@@ -30,7 +33,7 @@ Pod5Input::Pod5Input(const std::string& input, const std::string& model, int dev
     ::close(pipefd[1]);
     if (err != 0) {
         ::close(pipefd[0]);
-        throw std::runtime_error("Starting Python POD5 basecaller: " + std::string(std::strerror(err)));
+        throw std::runtime_error("Starting POD5 worker " + std::string(python) + ": " + std::strerror(err));
     }
     fd_ = pipefd[0];
 }
@@ -42,14 +45,18 @@ gzFile Pod5Input::take_stream() {
     return stream;
 }
 
-void Pod5Input::finish() {
+void Pod5Input::finish(const std::string& detail) {
     int status;
     pid_t ret;
     do { ret = waitpid(pid_, &status, 0); } while (ret < 0 && errno == EINTR);
     if (ret < 0) throw std::runtime_error("Waiting for POD5 basecaller: " + std::string(std::strerror(errno)));
     pid_ = -1;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("POD5 basecaller failed; see its diagnostic above");
+    std::string failure;
+    if (WIFSIGNALED(status)) failure = "terminated by signal " + std::to_string(WTERMSIG(status));
+    else if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        failure = "exited with code " + std::to_string(WEXITSTATUS(status));
+    if (!failure.empty())
+        throw std::runtime_error("POD5 basecaller " + failure + (detail.empty() ? "" : ". " + detail));
 }
 
 Pod5Input::~Pod5Input() {

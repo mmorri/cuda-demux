@@ -52,19 +52,19 @@ including startup was 2.54 s versus 3.45 s in one run of each version.
 These workstation timings cover the compiled kernel; the AGX Orin figures
 above were measured with the earlier batched implementation.
 
-## 3. Do not lose a run to one bad file or read
+## 3. Recover from a bad file or read (implemented)
 
-One truncated `.pod5` in a directory ends the run with `IOError: Invalid signature in file`, exit 1, and all
-output is removed. A read with a non-finite sample does the same. Suggestion: skip and count unreadable files and
-reads on stderr (as empty reads already are), and fail only when nothing could be called; or add `--strict` for the
-current behaviour.
+The caller reports unreadable POD5 files and reads, counts each separately,
+and continues with the next readable input. A run with no callable reads
+fails. Use `--strict` to fail immediately. The GPU acceptance test checks
+that a corrupt file and a non-finite signal between valid reads preserve
+all six expected FASTQ records and their barcode assignments.
 
-## 4. Report the worker's own failure
+## 4. Report the worker's own failure (implemented)
 
-When the Python worker dies in the middle of a record, the message is
-`Fatal error: Invalid four-line FASTQ record N in <file>.pod5`, which blames the input. In the POD5 path, catch the
-parse error, call `finish()`, and report the worker's exit code or signal first (`src/nanopore.cpp`, the FASTQ
-parser and `caller.finish()`).
+If the POD5 worker dies mid-record, the CLI reports its exit code or signal
+before the incomplete FASTQ record number. The Nanopore CLI regression
+exercises both failure modes and checks that partial output is cleaned up.
 
 ## 5. Make the tests prove more
 
@@ -87,10 +87,10 @@ it was fitted on and to 0.91 on a run from another flow cell. Before making it t
 
 ## 7. Smaller items
 
-- `--model` with FASTQ input reports a POD5 signature error; say "--model expects POD5 input" instead.
+- Implemented an early `--model expects POD5 input` error for FASTQ filenames.
 - Measure the window seams: each window is traced from a free start, so a base can be duplicated or dropped at a
-  seam. The code comment says this cannot happen.
-- Let the user name the Python interpreter (for example `CUDA_DEMUX_PYTHON`); today `python3` is taken from `PATH`.
+  seam. The windowing comment now describes the independent tracebacks.
+- Implemented `CUDA_DEMUX_PYTHON` to select the worker interpreter. It defaults to `python3` on `PATH`.
 - `configure_file(@ONLY)` would substitute any `@word@` in the script, and the whole script travels as one
   argument (Linux limit 128 KiB; 18 KiB today). A comment in the script would prevent surprises.
 - README pins `pod5==0.3.39`; 0.3.49 works. Either loosen the pin or say why it is needed.

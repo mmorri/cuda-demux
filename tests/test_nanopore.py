@@ -1,16 +1,18 @@
 """Exercise the Nanopore CLI. GPU tests use only generated reads."""
 import gzip
+import os
 import random
+import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-def run(binary, reads, panel, out, *options):
+def run(binary, reads, panel, out, *options, env=None, timeout=None):
     return subprocess.run(
         [binary, "--nanopore", "--input", reads, "--barcodes", panel,
-         "--output", out, *options], capture_output=True, text=True)
+         "--output", out, *options], capture_output=True, text=True, env=env, timeout=timeout)
 
 
 def check(ok, message):
@@ -43,6 +45,31 @@ def invalid_panels(binary, root):
         result = run(binary, reads, panel, out)
         check(result.returncode != 0 and error in result.stderr, result.stderr)
     check(not out.exists(), "invalid panel created output")
+    panel.write_text(">a\nACCT\n")
+    for name in ("in.fastq", "in.FQ.GZ"):
+        reads = root / name
+        reads.touch()
+        result = run(binary, reads, panel, out, "--model", "weights.zip")
+        check(result.returncode and "--model expects POD5 input" in result.stderr, result.stderr)
+    result = run(binary, reads, panel, out, "--strict")
+    check(result.returncode and "--strict applies to POD5 input" in result.stderr, result.stderr)
+    check(not out.exists(), "invalid POD5 arguments created output")
+
+
+def worker_failures(binary, root, panel):
+    raw, worker, out = root / "input.pod5", root / "test-worker", root / "worker-errors"
+    raw.touch()
+    for finish, error in [("exit 23", "exited with code 23"),
+                          ("kill -TERM $$", f"terminated by signal {signal.SIGTERM:d}"),
+                          ("exit 0", "")]:
+        worker.write_text("#!/bin/sh\nprintf '@good\\nACGT\\n+\\nIIII\\n@partial\\nACGT\\n+\\nI'\n" + finish + "\n")
+        worker.chmod(0o700)
+        result = run(binary, raw, panel, out, "--model", "weights.zip", "--batch-size", "1",
+                     env={**os.environ, "CUDA_DEMUX_PYTHON": str(worker)}, timeout=60)
+        prefix = f"POD5 basecaller {error}. " if error else ""
+        diagnostic = f"Fatal error: {prefix}Invalid four-line FASTQ record 2 in POD5 worker output"
+        check(result.returncode and diagnostic in result.stderr, result.stderr)
+        check(not list(out.iterdir()), "worker failure left partial FASTQ files")
 
 
 def gpu_tests(binary, root, allow_skip):
@@ -100,6 +127,8 @@ def gpu_tests(binary, root, allow_skip):
     check(result.returncode == 0, result.stderr)
     check((plain / "s64.fastq").read_text() == exact, "sample index 64 lost")
     check((plain / "unclassified.fastq").read_text() == tie, "ambiguous read assigned")
+
+    worker_failures(binary, root, panel)
 
     # A malformed record after a flushed batch must report failure and clean
     # its outputs. Existing files must survive both collisions and retries.

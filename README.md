@@ -66,8 +66,9 @@ cmake --build build-orin --parallel 2
 
 Use the integrated caller to turn raw signal into per-sample FASTQ in one pass,
 without installing a separate basecalling executable. It supports simplex R10.4.1 / E8.2 Kit 14 DNA at 400 bases/s.
-Install CUDA-enabled PyTorch in the Python environment used by `python3`;
-on Orin, use the build for your JetPack version. The POD5 path uses the
+Install CUDA-enabled PyTorch in the environment used by `python3`. To select
+a virtual environment explicitly, set `CUDA_DEMUX_PYTHON` to its Python
+executable. On Orin, use the PyTorch build for your JetPack version. The POD5 path uses the
 published Bonito HAC weights directly and runs independently of Dorado.
 [NVIDIA PyTorch installation](https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform/index.html) · [Bonito models](https://github.com/nanoporetech/bonito)
 
@@ -113,6 +114,13 @@ smaller batch needs less GPU memory and takes longer. If the GPU runs out of
 memory, the caller halves the batch, says so on stderr and continues. The
 network runs in half precision, so another batch size can change the last
 place of some scores and, with them, a few bases in a hundred thousand.
+
+By default, the caller skips unreadable POD5 files and reads with damaged
+signal. It writes the affected paths and read IDs (when available) to stderr
+and reports the number of files and reads skipped. Use `--strict` to stop at
+the first such error and remove FASTQ files created by that invocation.
+In both modes, incompatible chemistry, a basecaller failure, or an input
+with no callable reads fails the run.
 
 Each FASTQ record carries the POD5 read UUID, run ID, channel and model.
 Quality characters estimate substitution confidence conditional on a base

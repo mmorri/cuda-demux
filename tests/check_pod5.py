@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
 import edlib
 import pod5
@@ -97,6 +99,51 @@ def reference_check(reads, bam):
     check(errors <= 4200, f"Genomic fixture exceeded 4,200 edits: {errors}")
 
 
+def check_recovery(command, source, work, expected):
+    inputs = work / "recovery"
+    inputs.mkdir()
+    damaged_file = inputs / "b.pod5"
+    damaged_file.write_bytes(b"truncated")
+    damaged_id = UUID("a521ff7e-e926-40d8-bde0-978456ac080c")
+    with pod5.Reader(source) as reader, pod5.Writer(inputs / "a.pod5") as first, pod5.Writer(inputs / "c.pod5") as last:
+        records = (r.to_read() for r in reader.reads())
+        good = next(records)
+        first.add_read(good)
+        first.add_read(replace(good, read_id=damaged_id, calibration=pod5.Calibration(offset=float("nan"), scale=1)))
+        first.add_read(next(records))
+        for good in records:
+            last.add_read(good)
+
+    out = work / "recovered"
+    result = subprocess.run(command(inputs, "model.zip", out), capture_output=True, text=True)
+    check(result.returncode == 0, result.stderr)
+    for diagnostic in (str(damaged_file), str(damaged_id), "non-finite calibrated signal", "files=1 reads=1"):
+        check(diagnostic in result.stderr, result.stderr)
+    for path in expected.glob("*.fastq.gz"):
+        check(gzip.decompress((out / path.name).read_bytes()) == gzip.decompress(path.read_bytes()),
+              f"Recovery changed FASTQ records in {path.name}")
+
+    # Both strict failures follow at least one good read. Failures must clean
+    # up files created by this invocation and preserve existing output.
+    out = work / "strict"
+    out.mkdir()
+    keep = out / "keep.txt"
+    keep.write_text("previous output")
+
+    def expect_failure(input_path, options, diagnostic):
+        result = subprocess.run(command(input_path, "model.zip", out) + options, capture_output=True, text=True)
+        check(result.returncode and diagnostic in result.stderr, result.stderr)
+        check(list(out.iterdir()) == [keep] and keep.read_text() == "previous output", "Partial output on failure")
+
+    expect_failure(inputs, ["--strict", "--call-batch", "1"], f"Unreadable POD5 read {damaged_id}")
+    # With the damaged read removed, the corrupt file is the first failure.
+    (inputs / "a.pod5").unlink()
+    (inputs / "a.pod5").symlink_to(source)
+    expect_failure(inputs, ["--strict", "--call-batch", "1"], f"Unreadable POD5 file {damaged_file}")
+    expect_failure(damaged_file, [], "No callable signal reads")
+    print("POD5 recovery preserved all six FASTQ records and their bins. Strict and all-corrupt inputs failed cleanly.")
+
+
 def run(binary, cache, work):
     panel = Path(__file__).resolve().parents[1] / "barcodes" / "SQK-NBD114-96.fa"
 
@@ -128,6 +175,8 @@ def run(binary, cache, work):
     agreement = 1 - edits / len(ref)
     print(f"5 kHz published FASTQ: {ident}, {len(ref)} reference bases, {edits} edits, {agreement:.2%}")
     check(agreement >= 0.90, "5 kHz call differs substantially from published sequence")
+
+    check_recovery(command, cache / "raw.pod5", work, out)
 
     out = work / "canonical"
     subprocess.run(command(cache / "can_reads.pod5", "4khz.zip", out), check=True)

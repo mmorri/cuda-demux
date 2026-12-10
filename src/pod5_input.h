@@ -13,7 +13,7 @@ public:
     Pod5Input& operator=(const Pod5Input&) = delete;
 
     gzFile take_stream();
-    void finish();
+    void finish(const std::string& detail = {});
 
 private:
     int fd_ = -1;

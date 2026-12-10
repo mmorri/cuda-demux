@@ -26,6 +26,7 @@ from pathlib import Path
 try:
     import numpy as np
     import pod5
+    from pod5.api_utils import Pod5ApiException
     import torch
     from torch import nn
     try:
@@ -270,13 +271,10 @@ def fastq_strings(called, errors, table=None):
     return np.frombuffer(b"ACGT", dtype=np.uint8)[called].tobytes().decode(), (q + 33).tobytes().decode()
 
 
-def windows(read, stride, config):
+def windows(signal, stride, config):
     """Normalised signal windows of one read, with the frames each one owns."""
-    signal = read.signal_pa
     if not len(signal):
         return []
-    if not np.isfinite(signal).all():
-        raise ValueError(f"Missing or invalid calibrated signal for read {read.read_id}")
     if "standardisation" in config:
         shift = config["standardisation"]["mean"]
         scale = config["standardisation"]["stdev"]
@@ -284,7 +282,7 @@ def windows(read, stride, config):
         low, high = np.quantile(signal, [0.2, 0.9])
         shift, scale = max(10.0, 0.51 * (low + high)), max(1.0, 0.53 * (high - low))
     # Each frame belongs to exactly one core. Neighboring windows supply
-    # recurrent context without duplicating or dropping bases at a seam.
+    # recurrent context. Each window still traces its own best path.
     core, context = 1500 * stride, 100 * stride
     parts = []
     for start in range(0, len(signal), core):
@@ -352,14 +350,60 @@ def quality_table(model):
     return CALIBRATION[digest]
 
 
+class Pod5InputError(Exception):
+    """An input error that must stop the run."""
+
+
 def check_chemistry(info, rate):
     kit = info.sequencing_kit.upper().replace("_", "-")
     flowcell = info.flow_cell_product_code.upper()
     speed = info.context_tags.get("selected_speed_bases_per_second", "")
     if (info.sample_rate != rate or not flowcell.startswith(("FLO-MIN114", "FLO-PRO114", "FLO-FLG114"))
             or "114" not in kit or "260" in kit or (speed and speed != "400")):
-        raise ValueError(f"Unsupported POD5 chemistry for {rate} Hz DNA 400 bps model: "
-                         f"{flowcell}, {kit}, {info.sample_rate} Hz, speed {speed or 'unspecified'}")
+        raise Pod5InputError(f"Unsupported POD5 chemistry for {rate} Hz DNA 400 bps model: "
+                             f"{flowcell}, {kit}, {info.sample_rate} Hz, speed {speed or 'unspecified'}")
+
+
+def input_problem(location, exc, strict):
+    message = f"Unreadable POD5 {location}: {exc}"
+    if strict:
+        raise Pod5InputError(message) from exc
+    print(message, file=sys.stderr)
+
+
+def signal_reads(files, rate, strict):
+    # Recover only at POD5 read boundaries. Chemistry mismatches raise
+    # Pod5InputError, and inference and output run outside this generator.
+    bad_files = bad_reads = 0
+    for filename in files:
+        try:
+            with pod5.Reader(filename) as stream:
+                checked_info = None
+                for ordinal, read in enumerate(stream.reads(), 1):
+                    read_id = None
+                    try:
+                        read_id = read.read_id
+                        info, channel = read.run_info, read.pore.channel
+                        if checked_info is not info:
+                            check_chemistry(info, rate)
+                            checked_info = info
+                        signal = read.signal_pa
+                        if not np.isfinite(signal).all():
+                            raise ValueError("non-finite calibrated signal")
+                    except (Pod5InputError, MemoryError):
+                        raise
+                    except Exception as exc:
+                        # pod5.Reader raises plain Exception for a missing run-info row.
+                        location = f"read {read_id or ordinal} in {filename}"
+                        input_problem(location, exc, strict)
+                        bad_reads += 1
+                        continue
+                    yield read_id, info, channel, signal
+        except (Pod5ApiException, OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
+            input_problem(f"file {filename}", exc, strict)
+            bad_files += 1
+    if bad_files or bad_reads:
+        print(f"Skipped POD5 input: files={bad_files} reads={bad_reads}", file=sys.stderr)
 
 
 def main(path, model, device_number, ptx=None):
@@ -378,7 +422,6 @@ def main(path, model, device_number, ptx=None):
     if ptx is not None and torch.cuda.get_device_capability(device) >= (7, 5):
         traceback = CudaTraceback(ptx.encode(), device)
     reads = skipped = 0
-    checked = set()
     queue, batch = deque(), []  # reads awaiting windows, in input order; windows awaiting the GPU
 
     def drain(final=False):
@@ -412,22 +455,17 @@ def main(path, model, device_number, ptx=None):
             sys.stdout.write(f"{header}\n{seq}\n+\n{''.join(part[1] for part in parts)}\n")
             reads += 1
 
-    for filename in files:
-        with pod5.Reader(filename) as stream:
-            for read in stream.reads():
-                info = read.run_info
-                if info.acquisition_id not in checked:
-                    check_chemistry(info, rate)
-                    checked.add(info.acquisition_id)
-                parts = windows(read, stride, config)
-                if not parts:
-                    skipped += 1
-                    continue
-                record = (f"@{read.read_id} runid={info.acquisition_id} "
-                          f"ch={read.pore.channel} basecall_model={name}", [None] * len(parts))
-                queue.append(record)
-                batch.extend((record, slot, *part) for slot, part in enumerate(parts))
-                drain()
+    strict = os.environ.get("CUDA_DEMUX_POD5_STRICT") == "1"
+    for read_id, info, channel, signal in signal_reads(files, rate, strict):
+        parts = windows(signal, stride, config)
+        if not parts:
+            skipped += 1
+            continue
+        record = (f"@{read_id} runid={info.acquisition_id} ch={channel} basecall_model={name}",
+                  [None] * len(parts))
+        queue.append(record)
+        batch.extend((record, slot, *part) for slot, part in enumerate(parts))
+        drain()
     drain(final=True)
     if skipped:
         print(f"POD5 reads without called bases: {skipped}", file=sys.stderr)
