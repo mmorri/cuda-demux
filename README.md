@@ -1,6 +1,6 @@
 # CUDA-Demux
 
-**CUDA-Demux** demultiplexes Illumina BCL/CBCL runs and basecalled Oxford Nanopore DNA FASTQ reads on NVIDIA GPUs. Both modes produce per-sample FASTQ files.
+**CUDA-Demux** converts raw Oxford Nanopore DNA POD5 to per-sample FASTQ on NVIDIA GPUs. It also demultiplexes previously basecalled Nanopore FASTQ and Illumina BCL/CBCL runs.
 
 ## Features
 - **GPU Acceleration**: Fast barcode matching using CUDA kernels
@@ -50,7 +50,7 @@ The code is hosted on GitHub at: [https://github.com/mmorri/cuda-demux](https://
    ls cuda-demux
    ```
 
-## Nanopore FASTQ on NVIDIA Jetson Orin
+## Nanopore sequencing on NVIDIA Jetson Orin
 
 Build on the Orin under JetPack with the CUDA toolkit, a C++17 compiler, CMake,
 zlib, OpenMP and TinyXML2 installed. From the repository root, select Orin's
@@ -62,11 +62,27 @@ cmake -S . -B build-orin -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-orin --parallel 2
 ```
 
-Start with untrimmed, basecalled four-line DNA FASTQ. For POD5 or FAST5 signal
-data, basecall first and retain the barcode sequences. Dorado's `--no-trim`
-option preserves them. [Dorado read trimming](https://software-docs.nanoporetech.com/dorado/latest/basecaller/read_trimming/)
+### Raw DNA POD5 to per-sample FASTQ
 
-Create a barcode FASTA with one entry per sample in the pool. Use the sequence
+The raw caller supports simplex R10.4.1 / E8.2 Kit 14 DNA at 400 bases/s.
+Install CUDA-enabled PyTorch in the Python environment used by `python3`;
+on Orin, use the build for your JetPack version. The POD5 path uses the
+published Bonito HAC weights directly and runs independently of Dorado.
+[NVIDIA PyTorch installation](https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform/index.html) · [Bonito models](https://github.com/nanoporetech/bonito)
+
+Install the signal reader and select the model for the run's acquisition rate.
+Keep the downloaded ZIP intact. The caller verifies its digest and checks
+the chemistry metadata on each read.
+
+```bash
+python3 -m pip install 'pod5==0.3.39' 'tomli; python_version < "3.11"'
+# 5 kHz DNA. For 4 kHz, change v4.3.0 to v4.1.0.
+MODEL=dna_r10.4.1_e8.2_400bps_hac@v4.3.0.zip
+curl -fLO "https://cdn.oxfordnanoportal.com/software/analysis/bonito/$MODEL"
+```
+
+For SQK-NBD114-96, use the supplied `barcodes/SQK-NBD114-96.fa`. For a
+subset or custom sample names, create one FASTA entry per sample. Use the sequence
 from your kit and the desired output name as the first word of each header.
 For example, a native barcoding run using only NB01 and NB02 would use the
 following `barcodes.fa`. [Oxford Nanopore barcode sequences](https://nanoporetech.com/document/chemistry-technical-document)
@@ -77,6 +93,25 @@ CACAAAGACACCGACAACTTTCTT
 >NB02
 ACAGACGACTACAAACGGAATCGA
 ```
+
+Run the complete workflow on one POD5 file or a directory of POD5 files.
+Directories are searched recursively. Signal is processed one read at a time.
+The encoder runs on the GPU in overlapping windows and the host decodes its
+4-mer CRF scores. Called reads stream directly into the barcode matcher.
+
+```bash
+./build-orin/cuda-demux --nanopore --input pod5/ --model "$MODEL" \
+  --barcodes barcodes/SQK-NBD114-96.fa --output demultiplexed/ --gzip
+```
+
+Each FASTQ record carries the POD5 read UUID, run ID, channel and model.
+Quality characters estimate substitution confidence conditional on a base
+being emitted. These estimates have not been calibrated against empirical
+read error rates. Reads with no called bases are skipped and counted on stderr.
+
+### Already-basecalled FASTQ
+
+For untrimmed four-line FASTQ, use the same barcode FASTA and omit `--model`.
 
 ```bash
 ./build-orin/cuda-demux --nanopore --input fastq_pass/ --barcodes barcodes.fa \
@@ -97,13 +132,33 @@ ACAGACGACTACAAACGGAATCGA
   header (including read ID and metadata), sequence, separator, and qualities
   are preserved in input order within each file. Select a fresh output path
   for each run. Existing FASTQ files with the same names are protected.
-- Batches default to 512 reads with an 8 MiB FASTQ data budget. A read larger
+- Barcode matching batches default to 512 reads with an 8 MiB FASTQ data budget. A read larger
   than the budget is processed individually. Only the end windows are sent
   to the GPU. Use `--batch-size N` and `--device N` to select the read cap
   and CUDA device.
 
-To run the hardware check after building on Orin, run
-`python3 tests/test_nanopore.py ./build-orin/cuda-demux` from the repository root.
+### Reference validation
+
+The POD5 acceptance test downloads checksum-pinned models and fixtures into
+the specified cache. It checks the per-sample assignments on six 5 kHz reads
+and compares the one shared read ID with a published FASTQ call. It then
+compares 14 independent 4 kHz reads with the mapped genomic sequence
+reconstructed from the reference BAM. Every reference base is scored, with
+free overhangs on the called read to allow for adapters. The test reports one
+minus edit distance divided by reference length for each read and in aggregate.
+[Barcoded POD5 fixture](https://github.com/nanoporetech/dorado/tree/651980f48c21eb93a5c46c65e1f004136f02c07a/tests/data/barcode_demux/read_group_test) · [Mapped reference fixture](https://github.com/nanoporetech/remora/tree/0787dae2da818c49a3aaade10515b1e6df88e6bd/tests/data)
+
+```bash
+python3 -m pip install edlib pysam
+python3 tests/check_pod5.py ./build-orin/cuda-demux --cache ~/.cache/cuda-demux/check-pod5
+```
+
+On an RTX A4500 the raw 4 kHz test produced 3,804 edits across 87,252
+reference bases (95.64% aggregate agreement, 81.36–98.97% per read).
+The 5 kHz fixture produced two NB37, two NB42 and two unclassified reads.
+The Orin `sm_87` GPU kernels were built on the workstation. On-device
+throughput and memory use still need measurement. The FASTQ-only regression
+test is `python3 tests/test_nanopore.py ./build-orin/cuda-demux`.
 
 ## Illumina usage
 

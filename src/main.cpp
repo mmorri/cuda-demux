@@ -21,9 +21,10 @@ void print_usage() {
                  "  [--barcode-mismatches N]         mismatches allowed per index (0-4, default 1)\n"
                  "  [--batch-size N] [--gpu-mem-fraction F] [--device N]\n"
                  "  [--verbose]\n"
-                 "       cuda-demux --nanopore --input <FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
+                 "       cuda-demux --nanopore --input <POD5, FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
-                 "                  [--gzip] [--gzip-level N] [--verbose]\n"
+                 "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose]\n"
+                 "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
                  "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n";
 }
 
@@ -52,7 +53,7 @@ int main(int argc, char* argv[]) {
     try {
         std::string input_folder;
         std::string samplesheet;
-        std::string barcodes, opt_edits;
+        std::string barcodes, opt_edits, model;
         bool nanopore = false;
         std::string output_folder;
         bool gzip_output = false;
@@ -67,6 +68,7 @@ int main(int argc, char* argv[]) {
             const bool has_value = (i + 1 < argc);
             if (arg == "--input" && has_value) { input_folder = argv[++i]; }
             else if (arg == "--nanopore") { nanopore = true; }
+            else if (arg == "--model" && has_value) { model = argv[++i]; }
             else if (arg == "--barcodes" && has_value) { barcodes = argv[++i]; }
             else if (arg == "--barcode-edits" && has_value) { opt_edits = argv[++i]; }
             else if (arg == "--samplesheet" && has_value) { samplesheet = argv[++i]; }
@@ -88,8 +90,8 @@ int main(int argc, char* argv[]) {
         }
         if (nanopore && (!samplesheet.empty() || !opt_mismatches.empty() || !opt_mem_fraction.empty()))
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
-        if (!nanopore && (!barcodes.empty() || !opt_edits.empty()))
-            throw std::runtime_error("--barcodes and --barcode-edits require --nanopore");
+        if (!nanopore && (!barcodes.empty() || !opt_edits.empty() || !model.empty()))
+            throw std::runtime_error("--barcodes, --barcode-edits and --model require --nanopore");
         if (input_folder.empty() || output_folder.empty() || (nanopore ? barcodes.empty() : samplesheet.empty())) {
             print_usage();
             return 1;
@@ -106,7 +108,7 @@ int main(int argc, char* argv[]) {
                            opt_edits.empty() ? 2 : number(opt_edits, "--barcode-edits", 0, 4),
                            env_number("CUDA_DEMUX_BATCH_SIZE", 512, 1, 65535),
                            env_number("CUDA_DEMUX_DEVICE", 0, 0, std::numeric_limits<int>::max()),
-                           verbose && verbose[0] && verbose[0] != '0');
+                           verbose && verbose[0] && verbose[0] != '0', model);
             return 0;
         }
 

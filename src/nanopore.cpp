@@ -1,5 +1,6 @@
 #include "nanopore.h"
 #include "nanopore_match.h"
+#include "pod5_input.h"
 #include "common.h"
 
 #include <algorithm>
@@ -82,7 +83,7 @@ std::vector<fs::path> input_files(const fs::path& input) {
         if ((path.extension() == ".fastq" || path.extension() == ".fq") && entry.is_regular_file())
             files.push_back(entry.path());
     }
-    if (files.empty()) throw std::runtime_error("No FASTQ files in " + input.string());
+    if (files.empty()) throw std::runtime_error("No FASTQ files in " + input.string() + "; for POD5, supply --model");
     std::sort(files.begin(), files.end());
     return files;
 }
@@ -96,7 +97,7 @@ struct Record {
 // ultra-long read can span buffers without a fixed line limit.
 class FastqInput {
 public:
-    explicit FastqInput(const fs::path& path) : path_(path), file_(gzopen(path.c_str(), "rb")) {
+    FastqInput(const fs::path& path, gzFile file) : path_(path), file_(file) {
         if (!file_) throw std::runtime_error("Cannot open FASTQ: " + path_);
     }
     ~FastqInput() { gzclose(file_); }
@@ -160,7 +161,7 @@ public:
     }
 
     void open(const std::string& mode) {
-        int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+        int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
         if (fd < 0) throw std::runtime_error("Creating " + path_.string() + ": " + std::strerror(errno));
         owned_ = true;
         file_ = gzdopen(fd, mode.c_str());
@@ -199,9 +200,12 @@ private:
 
 void demux_nanopore(const std::string& input, const std::string& barcodes,
                     const std::string& output, bool gzip, int gzip_level,
-                    int max_edits, int batch_size, int device, bool verbose) {
+                    int max_edits, int batch_size, int device, bool verbose,
+                    const std::string& model) {
     const auto panel = load_panel(barcodes, max_edits);
-    const auto files = input_files(input);
+    if (model.empty() && fs::path(input).extension() == ".pod5")
+        throw std::runtime_error("Raw POD5 input needs a basecalling model; supply --model <HAC_MODEL.zip>");
+    const auto files = model.empty() ? input_files(input) : std::vector<fs::path>{};
     if (fs::is_directory(input) && fs::exists(output) && fs::equivalent(input, output))
         throw std::runtime_error("Choose an output directory distinct from the FASTQ input directory");
     nanopore::Matcher matcher(panel.sequences, batch_size, device);
@@ -243,9 +247,7 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
         batch_bytes = 0;
     };
 
-    for (const auto& path : files) {
-        if (verbose) std::cerr << "Reading " << path << '\n';
-        FastqInput stream(path);
+    auto process_stream = [&](FastqInput& stream) {
         Record read;
         while (stream.next(read)) {
             const size_t bytes = read.bytes();
@@ -254,6 +256,18 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
             batch_bytes += bytes;
             if (batch.size() == static_cast<size_t>(batch_size) || batch_bytes >= byte_budget) flush();
         }
+    };
+    if (model.empty()) {
+        for (const auto& path : files) {
+            if (verbose) std::cerr << "Reading " << path << '\n';
+            FastqInput stream(path, gzopen(path.c_str(), "rb"));
+            process_stream(stream);
+        }
+    } else {
+        Pod5Input caller(input, model, device);
+        FastqInput stream(input, caller.take_stream());
+        process_stream(stream);
+        caller.finish();  // EOF alone also occurs if inference fails mid-run.
     }
     flush();
     for (auto& w : writers) w->close();

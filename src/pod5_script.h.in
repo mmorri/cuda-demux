@@ -1,0 +1,4 @@
+#pragma once
+
+// Keep the optional Python caller with the executable when it is packaged.
+inline constexpr char pod5_script[] = R"PYTHON(@POD5_SCRIPT@)PYTHON";

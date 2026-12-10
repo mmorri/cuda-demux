@@ -115,10 +115,17 @@ if(CMAKE_VERSION VERSION_LESS 3.18)
   endforeach()
 endif()
 
+# The same binary ships in standalone, deb and rpm builds. Embed the optional
+# POD5 worker so relocating the executable does not invalidate its path.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/pod5_basecall.py)
+file(READ "${PROJECT_SOURCE_DIR}/src/pod5_basecall.py" POD5_SCRIPT)
+configure_file(src/pod5_script.h.in generated/pod5_script.h @ONLY)
+
 # Add the source files
 add_executable(cuda-demux
     src/main.cpp
     src/nanopore.cpp
+    src/pod5_input.cpp
     src/nanopore_match.cu
     src/demux.cu
     src/bcl_parser.cpp
@@ -126,6 +133,8 @@ add_executable(cuda-demux
     src/fastq_writer.cpp
     src/common_adapters.cpp
 )
+
+target_include_directories(cuda-demux PRIVATE ${PROJECT_BINARY_DIR}/generated)
 
 # Set CUDA properties
 set_target_properties(cuda-demux PROPERTIES
