@@ -1,7 +1,10 @@
 """Raw DNA simplex caller used by cuda-demux --nanopore --model.
 
-The neural network runs on CUDA. The bounded-window CRF traceback runs on the
-host. The archive digest identifies both the weights and their configuration.
+The neural network and the bounded-window CRF traceback both run on CUDA, on
+batches of windows taken from consecutive reads. Windows of unequal length
+share a batch: every layer is told each window's length, so padding never
+reaches a real frame. The archive digest identifies both the weights and
+their configuration.
 """
 import hashlib
 import io
@@ -10,7 +13,7 @@ import os
 import sys
 import tempfile
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 try:
@@ -30,12 +33,13 @@ MODEL_RATES = {
     "604c9847371be7be5eaf50d8edf07b8b3ffec3709fbbdfad8e52e78cff803286": 4000,
     "8c9c7f1da3fe09481f2bde3442cba3c550c7bb8d306aa7854b06739c8987de20": 5000,
 }
-STATES = np.arange(256)
-BASES = np.arange(4)
-# Scores are indexed by (destination 4-mer, base dropped from the source).
-PREV = STATES[:, None] // 4 + 64 * BASES
-NEXT = (STATES[:, None] % 64) * 4 + BASES
-DROPPED = STATES[:, None] // 64
+STAY = 2.0  # blank_score of the published CRF models
+# Windows decoded together. The traceback costs a fixed time per frame however
+# many windows share it, so larger is faster. Half-precision scores take 2 KiB
+# per frame and window: about 3.5 MiB per full window.
+BATCH = 512
+# Windows per encoder pass. Larger passes were no faster on Orin and need more memory.
+ENCODE_BATCH = 128
 
 
 class TimeMajor(nn.Module):
@@ -103,48 +107,102 @@ def load_model(path, device):
     return net.eval().to(device=device, dtype=torch.float16), model_name, rate, stride, config
 
 
-def decode(scores, begin, end):
-    """Max-score CRF path with free initial state and a +2 stay transition."""
-    n = len(scores)
-    moves = np.empty((n, 256), dtype=np.uint8)
-    best = np.zeros(256, dtype=np.float32)
-    for t, frame in enumerate(scores):
-        steps = best[PREV] + frame
-        dropped = steps.argmax(axis=1)
-        step = steps[STATES, dropped]
-        stay = best + 2.0
-        moves[t] = np.where(step > stay, dropped + 1, 0)
-        best = np.maximum(stay, step)
-        best -= best.max()
+def frame_mask(lengths, size):
+    return torch.arange(size, device=lengths.device)[None, :] < lengths[:, None]
+
+
+def encode(net, sublayers, x, lengths):
+    """Run a padded batch (N, 1, samples). Returns scores (T, N, 1024) and frame counts.
+
+    Convolutions see zeros past each window's end, as their own padding would
+    supply. A reversed LSTM reverses each window within its own length, so the
+    padding always follows the signal in time.
+    """
+    for module, layer in zip(net.encoder, sublayers):
+        kind = layer["type"]
+        if kind == "convolution":
+            x = module(x * frame_mask(lengths, x.shape[2])[:, None, :])
+            lengths = (lengths + 2 * layer["padding"] - layer["winlen"]) // layer["stride"] + 1
+        elif kind == "lstm" and layer["reverse"]:
+            steps = torch.arange(x.shape[0], device=x.device)[:, None]
+            order = torch.where(steps < lengths[None, :], lengths[None, :] - 1 - steps, steps)
+            order = order[:, :, None].expand(-1, -1, x.shape[2])
+            x, _ = module.rnn(x.gather(0, order))
+            x = x.gather(0, order)
+        elif kind == "lstm":
+            x, _ = module.rnn(x)
+        else:
+            x = module(x)
+    return x, lengths
+
+
+def decode(scores, lengths, begin, end):
+    """Max-score CRF path with free initial state and a +2 stay transition.
+
+    scores is (T, N, 1024): per frame and window, 256 destination 4-mers by
+    the base dropped from the source. Each window is traced over its own
+    length and emits the bases whose step falls in [begin, end). Returns the
+    called bases and their error estimates, one pair of arrays per window.
+    """
+    device = scores.device
+    frames, count = scores.shape[:2]
+    states = torch.arange(256, device=device)
+    bases = torch.arange(4, device=device)
+    prev = states[:, None] // 4 + 64 * bases
+    succ = (states[:, None] % 64) * 4 + bases
+    dropped = (states // 64)[:, None].expand(256, 4)
+    rows = torch.arange(count, device=device)
+
+    moves = torch.empty((frames, count, 256), dtype=torch.uint8, device=device)
+    best = torch.zeros((count, 256), device=device)
+    for t in range(frames):
+        step, source = (best[:, prev] + scores[t].float().view(count, 256, 4)).max(dim=2)
+        stay = best + STAY
+        moves[t] = torch.where(step > stay, source + 1, 0)
+        ahead = torch.maximum(stay, step)
+        ahead -= ahead.max(dim=1, keepdim=True).values
+        best = torch.where((t < lengths)[:, None], ahead, best)
 
     # Suffix probabilities let us estimate the relative confidence of each
     # emitted base conditioned on stepping from the traced predecessor.
-    state = best.argmax()
-    suffix = np.zeros(256, dtype=np.float32)
-    sequence, quality = [], []
-    for t in range(n - 1, -1, -1):
-        transition = int(moves[t, state])
-        outgoing = scores[t][NEXT, DROPPED] + suffix[NEXT]
-        if transition:
-            emitted = state % 4
-            state = PREV[state, transition - 1]
-            if begin <= t < end:
-                alternatives = outgoing[state]
-                weights = np.exp(alternatives - alternatives.max())
-                error = 1.0 - float(weights[emitted] / weights.sum())
-                q = round(-10 * math.log10(max(error, 1e-4)))
-                sequence.append("ACGT"[emitted])
-                quality.append(chr(33 + min(40, q)))
-        suffix = np.logaddexp(suffix + 2.0, np.logaddexp.reduce(outgoing, axis=1))
-        suffix -= suffix.max()
-    return "".join(sequence[::-1]), "".join(quality[::-1])
+    state = best.argmax(dim=1)
+    suffix = torch.zeros((count, 256), device=device)
+    emitted = torch.zeros((frames, count), dtype=torch.bool, device=device)
+    called = torch.zeros((frames, count), dtype=torch.uint8, device=device)
+    errors = torch.zeros((frames, count), device=device)
+    for t in range(frames - 1, -1, -1):
+        live = t < lengths
+        outgoing = scores[t].float().view(count, 256, 4)[:, succ, dropped] + suffix[:, succ]
+        transition = moves[t, rows, state].long()
+        stepped = (transition > 0) & live
+        base = state % 4
+        state = torch.where(stepped, prev[state, (transition - 1).clamp(min=0)], state)
+        alternatives = outgoing[rows, state]
+        weights = torch.exp(alternatives - alternatives.max(dim=1, keepdim=True).values)
+        emitted[t] = stepped & (begin <= t) & (t < end)
+        called[t] = base
+        errors[t] = 1.0 - weights[rows, base] / weights.sum(dim=1)
+        behind = torch.logaddexp(suffix + STAY, torch.logsumexp(outgoing, dim=2))
+        behind -= behind.max(dim=1, keepdim=True).values
+        suffix = torch.where(live[:, None], behind, suffix)
+
+    emitted, called = emitted.cpu().numpy(), called.cpu().numpy()
+    errors = errors.cpu().numpy().astype(np.float64)
+    return [(called[emitted[:, n], n], errors[emitted[:, n], n]) for n in range(count)]
 
 
-@torch.inference_mode()
-def call_read(read, net, device, stride, config):
+def fastq_strings(called, errors):
+    """Bases and Phred+33 qualities of one window, capped at Q40."""
+    q = np.rint(-10 * np.log10(np.maximum(errors, 1e-4)))
+    return (np.frombuffer(b"ACGT", dtype=np.uint8)[called].tobytes().decode(),
+            (np.minimum(40, q).astype(np.uint8) + 33).tobytes().decode())
+
+
+def windows(read, stride, config):
+    """Normalised signal windows of one read, with the frames each one owns."""
     signal = read.signal_pa
     if not len(signal):
-        return "", ""
+        return []
     if not np.isfinite(signal).all():
         raise ValueError(f"Missing or invalid calibrated signal for read {read.read_id}")
     if "standardisation" in config:
@@ -156,17 +214,41 @@ def call_read(read, net, device, stride, config):
     # Each frame belongs to exactly one core. Neighboring windows supply
     # recurrent context without duplicating or dropping bases at a seam.
     core, context = 1500 * stride, 100 * stride
-    seq, qual = [], []
+    parts = []
     for start in range(0, len(signal), core):
         stop = min(start + core, len(signal))
         left, right = max(0, start - context), min(len(signal), stop + context)
         window = np.asarray((signal[left:right] - shift) / scale, dtype=np.float32)
-        x = torch.from_numpy(window).to(device=device, dtype=torch.float16)
-        scores = net(x.view(1, 1, -1)).float().cpu().numpy().reshape(-1, 256, 4)
-        part, quality = decode(scores, (start - left) // stride, (stop - left + stride - 1) // stride)
-        seq.append(part)
-        qual.append(quality)
-    return "".join(seq), "".join(qual)
+        parts.append((window, (start - left) // stride, (stop - left + stride - 1) // stride))
+    return parts
+
+
+def score_batch(batch, net, device, config):
+    """Half-precision scores (T, N, 1024) and frame counts for a list of (window, begin, end)."""
+    sizes = [len(window) for window, _, _ in batch]
+    scores, lengths = None, []
+    for first in range(0, len(batch), ENCODE_BATCH):
+        part = batch[first:first + ENCODE_BATCH]
+        host = np.zeros((len(part), 1, max(sizes)), dtype=np.float32)
+        for n, (window, _, _) in enumerate(part):
+            host[n, 0, :len(window)] = window
+        x = torch.from_numpy(host).to(device=device, dtype=torch.float16)
+        x, frames = encode(net, config["encoder"]["sublayers"], x,
+                           torch.tensor(sizes[first:first + ENCODE_BATCH], device=device))
+        if scores is None:
+            scores = torch.empty((x.shape[0], len(batch), x.shape[2]), dtype=x.dtype, device=device)
+        scores[:, first:first + len(part)] = x
+        lengths.append(frames)
+    return scores, torch.cat(lengths)
+
+
+@torch.inference_mode()
+def call_batch(batch, net, device, config):
+    """Call a list of (window, begin, end). Returns (sequence, quality) per window."""
+    scores, lengths = score_batch(batch, net, device, config)
+    begin = torch.tensor([b for _, b, _ in batch], device=device)
+    end = torch.tensor([e for _, _, e in batch], device=device)
+    return [fastq_strings(*call) for call in decode(scores, lengths, begin, end)]
 
 
 def check_chemistry(info, rate):
@@ -190,17 +272,41 @@ def main(path, model, device_number):
     device = torch.device("cuda", int(device_number))
     net, name, rate, stride, config = load_model(model, device)
     reads = skipped = 0
+    checked = set()
+    queue, batch = deque(), []  # reads awaiting windows, in input order; windows awaiting the GPU
+
+    def drain(final=False):
+        nonlocal reads, skipped, batch
+        while len(batch) >= BATCH or (final and batch):
+            head, batch = batch[:BATCH], batch[BATCH:]
+            for (record, slot, *_), call in zip(head, call_batch([w[2:] for w in head], net, device, config)):
+                record[1][slot] = call
+        while queue and all(part is not None for part in queue[0][1]):
+            header, parts = queue.popleft()
+            seq = "".join(part[0] for part in parts)
+            if not seq:
+                skipped += 1
+                continue
+            sys.stdout.write(f"{header}\n{seq}\n+\n{''.join(part[1] for part in parts)}\n")
+            reads += 1
+
     for filename in files:
         with pod5.Reader(filename) as stream:
             for read in stream.reads():
-                check_chemistry(read.run_info, rate)
-                seq, q = call_read(read, net, device, stride, config)
-                if not seq:
+                info = read.run_info
+                if info.acquisition_id not in checked:
+                    check_chemistry(info, rate)
+                    checked.add(info.acquisition_id)
+                parts = windows(read, stride, config)
+                if not parts:
                     skipped += 1
                     continue
-                print(f"@{read.read_id} runid={read.run_info.acquisition_id} "
-                      f"ch={read.pore.channel} basecall_model={name}\n{seq}\n+\n{q}")
-                reads += 1
+                record = (f"@{read.read_id} runid={info.acquisition_id} "
+                          f"ch={read.pore.channel} basecall_model={name}", [None] * len(parts))
+                queue.append(record)
+                batch.extend((record, slot, *part) for slot, part in enumerate(parts))
+                drain()
+    drain(final=True)
     if skipped:
         print(f"POD5 reads without called bases: {skipped}", file=sys.stderr)
     if not reads:
