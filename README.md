@@ -123,7 +123,8 @@ For untrimmed four-line FASTQ, use the same barcode FASTA and omit `--model`.
 
 - `--input` accepts one plain or gzipped FASTQ, or a directory containing
   `.fastq`, `.fq`, `.fastq.gz` or `.fq.gz` files at its top level. Files are
-  processed in filename order.
+  processed in filename order. `--input -` reads plain or gzipped FASTQ from
+  standard input; a named pipe is read the same way.
 - The GPU searches the first and last 150 bases for each barcode in both
   orientations. A substitution, insertion or deletion costs one edit.
   `--barcode-edits N` sets the maximum per barcode (0–4, default 2).

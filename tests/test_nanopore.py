@@ -91,6 +91,22 @@ def gpu_tests(binary, root, allow_skip):
         actual = gzip.decompress((out / (name + ".fastq.gz")).read_bytes()).decode()
         check(actual == expected, f"incorrect records in {name}")
 
+    # The same records as one gzip stream on standard input, and through a pipe
+    # named as a path, give the same files.
+    stream = gzip.compress("".join(records).encode())
+    for name, source in [("piped", "-"), ("device", "/dev/stdin")]:
+        piped = root / name
+        result = subprocess.run([binary, "--nanopore", "--input", source, "--barcodes", panel, "--output", piped,
+                                 "--batch-size", "3"], input=stream, capture_output=True)
+        check(result.returncode == 0 and b"classified: 8, unclassified: 4" in result.stdout, result.stderr)
+        for sample in ["a", "b", "long", "unused", "unclassified"]:
+            check((piped / (sample + ".fastq")).read_bytes() ==
+                  gzip.decompress((out / (sample + ".fastq.gz")).read_bytes()), f"{name} input differs in {sample}")
+    result = subprocess.run([binary, "--nanopore", "--input", "-", "--barcodes", panel, "--output", root / "cut"],
+                            input=stream[:-8], capture_output=True, text=False)
+    check(result.returncode != 0 and b"Reading standard input" in result.stderr, result.stderr)
+    check(not list((root / "cut").iterdir()), "partial output after damaged standard input")
+
     # One hit from the second panel entry handled by thread zero (index 64).
     # Equal-distance ties between those samples must survive the reduction.
     codes = [a] + ["".join(rng.choices("ACGT", k=24)) for _ in range(63)] + [a[:-1] + "A"]
@@ -215,6 +231,10 @@ def tag_tests(binary, root):
             outputs.append(result.stdout)
         check(outputs[0] == outputs[1], f"{options}: host and GPU counts differ")
     check("skipped (shorter than 150): 3" in result.stdout, result.stdout)
+    rows.unlink()
+    result = subprocess.run([binary, "--nanopore", "--tag", "--cpu", "--input", "-", "--barcodes", panel,
+                             "--tag-reads", rows], input=reads.read_text(), capture_output=True, text=True)
+    check(result.returncode == 0 and rows.read_text() == table(), f"standard input: {result.stderr}")
 
     # The default mode still assigns one barcode per read: the reads carrying
     # two different barcodes stay unclassified there.

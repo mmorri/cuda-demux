@@ -96,8 +96,14 @@ Panel load_panel(const fs::path& path, int max_edits, bool tagging = false) {
     return panel;
 }
 
+// "-" is standard input. A FIFO or character device (such as /dev/stdin or a
+// shell process substitution) is read as one stream as well.
+const char* const standard_input = "-";
+
 std::vector<fs::path> input_files(const fs::path& input) {
-    if (fs::is_regular_file(input)) return {input};
+    if (input == standard_input || fs::is_regular_file(input) || fs::is_fifo(input) ||
+        fs::is_character_file(input))
+        return {input};
     if (!fs::is_directory(input)) throw std::runtime_error("Cannot open FASTQ input: " + input.string());
     std::vector<fs::path> files;
     for (const auto& entry : fs::directory_iterator(input)) {
@@ -123,6 +129,10 @@ public:
     FastqInput(const fs::path& path, gzFile file) : path_(path), file_(file) {
         if (!file_) throw std::runtime_error("Cannot open FASTQ: " + path_);
     }
+    // A FASTQ file, or standard input for "-". zlib reads plain and gzip data.
+    explicit FastqInput(const fs::path& path)
+        : FastqInput(path == standard_input ? fs::path("standard input") : path,
+                     path == standard_input ? gzdopen(dup(STDIN_FILENO), "rb") : gzopen(path.c_str(), "rb")) {}
     ~FastqInput() { gzclose(file_); }
 
     bool next(Record& r) {
@@ -275,6 +285,8 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     const auto panel = load_panel(barcodes, max_edits);
     if (model.empty() && fs::path(input).extension() == ".pod5")
         throw std::runtime_error("Raw POD5 input needs a basecalling model; supply --model <HAC_MODEL.zip>");
+    if (!model.empty() && input == standard_input)
+        throw std::runtime_error("POD5 input is a file or directory; standard input carries FASTQ only");
     const auto files = model.empty() ? input_files(input) : std::vector<fs::path>{};
     if (fs::is_directory(input) && fs::exists(output) && fs::equivalent(input, output))
         throw std::runtime_error("Choose an output directory distinct from the FASTQ input directory");
@@ -337,7 +349,7 @@ void demux_nanopore(const std::string& input, const std::string& barcodes,
     if (model.empty()) {
         for (const auto& path : files) {
             if (verbose) std::cerr << "Reading " << path << '\n';
-            FastqInput stream(path, gzopen(path.c_str(), "rb"));
+            FastqInput stream(path);
             process_stream(stream);
         }
     } else {
@@ -492,7 +504,7 @@ void tag_nanopore(const NanoporeTagOptions& o) {
 
     for (const auto& path : files) {
         if (o.verbose) std::cerr << "Reading " << path << '\n';
-        FastqInput stream(path, gzopen(path.c_str(), "rb"));
+        FastqInput stream(path);
         Record read;
         while (stream.next(read)) {
             ++total;

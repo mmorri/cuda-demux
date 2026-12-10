@@ -26,6 +26,7 @@ void print_usage() {
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
                  "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose] [--timing]\n"
                  "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
+                 "  --input -          read plain or gzipped FASTQ from standard input\n"
                  "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n"
                  "       cuda-demux --nanopore --tag --input <FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  [--summary <JSON>] [--tag-reads <TSV>] [--forward-only] [--min-length N]\n"
