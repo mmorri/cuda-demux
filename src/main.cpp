@@ -23,8 +23,9 @@ void print_usage() {
                  "  [--verbose]\n"
                  "       cuda-demux --nanopore --input <POD5, FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
-                 "                  [--model HAC_MODEL.zip] [--gzip] [--gzip-level N] [--verbose]\n"
+                 "                  [--model HAC_MODEL.zip] [--call-batch N] [--gzip] [--gzip-level N] [--verbose]\n"
                  "  --model <HAC_MODEL.zip>  basecall DNA POD5 input (file or directory) before demultiplexing\n"
+                 "  --call-batch N     signal windows basecalled together (default 512; lower it to use less GPU memory)\n"
                  "  --barcode-edits N  edits per Nanopore barcode (0-4, default 2)\n";
 }
 
@@ -53,7 +54,7 @@ int main(int argc, char* argv[]) {
     try {
         std::string input_folder;
         std::string samplesheet;
-        std::string barcodes, opt_edits, model;
+        std::string barcodes, opt_edits, model, opt_call_batch;
         bool nanopore = false;
         std::string output_folder;
         bool gzip_output = false;
@@ -69,6 +70,7 @@ int main(int argc, char* argv[]) {
             if (arg == "--input" && has_value) { input_folder = argv[++i]; }
             else if (arg == "--nanopore") { nanopore = true; }
             else if (arg == "--model" && has_value) { model = argv[++i]; }
+            else if (arg == "--call-batch" && has_value) { opt_call_batch = argv[++i]; }
             else if (arg == "--barcodes" && has_value) { barcodes = argv[++i]; }
             else if (arg == "--barcode-edits" && has_value) { opt_edits = argv[++i]; }
             else if (arg == "--samplesheet" && has_value) { samplesheet = argv[++i]; }
@@ -92,6 +94,11 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
         if (!nanopore && (!barcodes.empty() || !opt_edits.empty() || !model.empty()))
             throw std::runtime_error("--barcodes, --barcode-edits and --model require --nanopore");
+        if (!opt_call_batch.empty()) {
+            if (model.empty()) throw std::runtime_error("--call-batch applies to POD5 input and requires --model");
+            number(opt_call_batch, "--call-batch", 1, 65535);
+            setenv("CUDA_DEMUX_CALL_BATCH", opt_call_batch.c_str(), 1);  // read by the POD5 worker
+        }
         if (input_folder.empty() || output_folder.empty() || (nanopore ? barcodes.empty() : samplesheet.empty())) {
             print_usage();
             return 1;

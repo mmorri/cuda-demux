@@ -105,6 +105,12 @@ run on the GPU. Called reads stream into the barcode matcher in input order.
   --barcodes barcodes/SQK-NBD114-96.fa --output demultiplexed/ --gzip
 ```
 
+`--call-batch N` sets how many signal windows are called together (default
+512). The environment variable `CUDA_DEMUX_CALL_BATCH` does the same. A
+smaller batch needs less GPU memory and takes longer. The network runs in
+half precision, so another batch size can change the last place of some
+scores and, rarely, a base.
+
 Each FASTQ record carries the POD5 read UUID, run ID, channel and model.
 Quality characters estimate substitution confidence conditional on a base
 being emitted. These estimates have not been calibrated against empirical

@@ -37,7 +37,7 @@ STAY = 2.0  # blank_score of the published CRF models
 # Windows decoded together. The traceback costs a fixed time per frame however
 # many windows share it, so larger is faster. Half-precision scores take 2 KiB
 # per frame and window: about 3.5 MiB per full window.
-BATCH = 512
+DEFAULT_BATCH = 512
 # Windows per encoder pass. Larger passes were no faster on Orin and need more memory.
 ENCODE_BATCH = 128
 
@@ -251,6 +251,13 @@ def call_batch(batch, net, device, config):
     return [fastq_strings(*call) for call in decode(scores, lengths, begin, end)]
 
 
+def batch_limit():
+    text = os.environ.get("CUDA_DEMUX_CALL_BATCH", str(DEFAULT_BATCH))
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"CUDA_DEMUX_CALL_BATCH must be a positive whole number, not '{text}'")
+    return int(text)
+
+
 def check_chemistry(info, rate):
     kit = info.sequencing_kit.upper().replace("_", "-")
     flowcell = info.flow_cell_product_code.upper()
@@ -269,6 +276,7 @@ def main(path, model, device_number):
         files = [path]
     if not files:
         raise ValueError(f"No POD5 files in {path}")
+    limit = batch_limit()
     device = torch.device("cuda", int(device_number))
     net, name, rate, stride, config = load_model(model, device)
     reads = skipped = 0
@@ -277,8 +285,8 @@ def main(path, model, device_number):
 
     def drain(final=False):
         nonlocal reads, skipped, batch
-        while len(batch) >= BATCH or (final and batch):
-            head, batch = batch[:BATCH], batch[BATCH:]
+        while len(batch) >= limit or (final and batch):
+            head, batch = batch[:limit], batch[limit:]
             for (record, slot, *_), call in zip(head, call_batch([w[2:] for w in head], net, device, config)):
                 record[1][slot] = call
         while queue and all(part is not None for part in queue[0][1]):
