@@ -89,6 +89,11 @@ build_rpm() {
     # Update version in spec
     sed -i "s/Version:.*/Version:        $VERSION/" ~/rpmbuild/SPECS/cuda-demux.spec
 
+    # This tarball comes from HEAD, not the historical release in Source0.
+    if git show HEAD:LICENSE | grep -Fx "SPDX-License-Identifier: LicenseRef-MITNC-1.0" >/dev/null; then
+        sed -i 's/^License:.*/License:        LicenseRef-MITNC-1.0/' ~/rpmbuild/SPECS/cuda-demux.spec
+    fi
+
     # Build RPM
     cd ~/rpmbuild
     rpmbuild -ba SPECS/cuda-demux.spec || print_warning "RPM build failed - you may need to install build dependencies"

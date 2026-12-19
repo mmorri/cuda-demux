@@ -277,7 +277,7 @@ sudo rpm -ivh *.rpm
    - Virtual machines
    - Mock/sbuild/pbuilder
 
-3. **Licensing:** Ensure all dependencies are compatible with MIT license
+3. **Licensing:** Check the distribution’s policy on [MITNC-1.0](../LICENSE) and verify dependency licenses before submitting.
 
 4. **Security:** Enable reproducible builds where possible
 

@@ -3,6 +3,7 @@ Version:        1.0.0
 Release:        1%{?dist}
 Summary:        GPU-accelerated Illumina sequencing demultiplexer
 
+# Source0 points to an MIT release. Use LicenseRef-MITNC-1.0 for new sources.
 License:        MIT
 URL:            https://github.com/mmorri/cuda-demux
 Source0:        https://github.com/mmorri/cuda-demux/archive/v%{version}/%{name}-%{version}.tar.gz

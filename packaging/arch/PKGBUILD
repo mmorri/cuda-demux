@@ -5,7 +5,11 @@ pkgrel=1
 pkgdesc="High-performance GPU-accelerated tool for demultiplexing Illumina sequencing data"
 arch=('x86_64')
 url="https://github.com/mmorri/cuda-demux"
-license=('MIT')
+# This recipe downloads the selected tag, including its LICENSE.
+case "$pkgver" in
+    1.0.0|1.0.1|1.1.0|1.2.0|1.2.1) license=('MIT') ;;
+    *) license=('LicenseRef-MITNC-1.0') ;;
+esac
 depends=('cuda>=11.0' 'zlib' 'gcc-libs' 'glibc')
 makedepends=('cmake>=3.16' 'git' 'cuda>=11.0')
 optdepends=('cuda-12.0: Support for newer CUDA toolkit')
