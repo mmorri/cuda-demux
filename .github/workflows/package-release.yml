@@ -53,7 +53,7 @@ jobs:
             zlib1g-dev libomp-dev \
             git ca-certificates \
             dpkg-dev rpm fakeroot file gh python3-pip python3-numpy
-          python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu'
+          python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu' 'pysam==0.23.3'
 
       - name: Prepare isolated release directory
         run: |
@@ -79,7 +79,7 @@ jobs:
 
       - name: Test the release build before packaging
         run: |
-          python3 -c 'import numpy, torch'
+          python3 -c 'import numpy, torch, pysam'
           ctest --test-dir build --output-on-failure --no-tests=error
           deps=$(ldd build/cuda-demux)
           echo "$deps"

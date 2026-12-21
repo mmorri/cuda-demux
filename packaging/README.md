@@ -45,6 +45,7 @@ without installing a distribution toolchain.
 ## Dependencies
 
 ### Runtime Dependencies
+- Optional BAM splitting uses Python 3 and pysam. Select a virtual environment with `CUDA_DEMUX_PYTHON`.
 - CUDA runtime libraries (11.0+)
 - zlib
 - OpenMP runtime

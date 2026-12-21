@@ -115,9 +115,11 @@ if(CMAKE_VERSION VERSION_LESS 3.18)
   endforeach()
 endif()
 
-# The same binary ships in standalone, deb and rpm builds. Embed the optional
-# POD5 worker so relocating the executable does not invalidate its path.
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/pod5_basecall.py)
+# The same binary ships in standalone, deb and rpm builds. Embed both optional
+# Python helpers so they move with the executable.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/pod5_basecall.py src/split_bam.py)
+file(READ "${PROJECT_SOURCE_DIR}/src/split_bam.py" SPLIT_BAM_SCRIPT)
+configure_file(src/split_bam.h.in generated/split_bam.h @ONLY)
 file(READ "${PROJECT_SOURCE_DIR}/src/pod5_basecall.py" POD5_SCRIPT)
 configure_file(src/pod5_script.h.in generated/pod5_script.h @ONLY)
 
@@ -194,6 +196,9 @@ if(BUILD_TESTING)
     add_test(NAME cuda-demux-unit-tests COMMAND cuda-demux-unit-tests)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME bam-metadata COMMAND ${Python3_EXECUTABLE} -I
+                 ${PROJECT_SOURCE_DIR}/tests/test_split_bam.py $<TARGET_FILE:cuda-demux>)
+        set_tests_properties(bam-metadata PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME nanopore-input-validation COMMAND ${Python3_EXECUTABLE}
                  ${PROJECT_SOURCE_DIR}/tests/test_nanopore.py $<TARGET_FILE:cuda-demux> --validate)
         add_test(NAME pod5-decode-cpu COMMAND ${Python3_EXECUTABLE}

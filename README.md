@@ -1,6 +1,6 @@
 # CUDA-Demux
 
-**CUDA-Demux** converts raw Oxford Nanopore DNA POD5 to per-sample FASTQ on NVIDIA GPUs. It also demultiplexes previously basecalled Nanopore FASTQ and Illumina BCL/CBCL runs.
+**CUDA-Demux** converts raw Oxford Nanopore DNA POD5 to per-sample FASTQ on NVIDIA GPUs. It also demultiplexes previously basecalled Nanopore FASTQ and Illumina BCL/CBCL runs. It can split BAM files by existing assignments from Oxford Nanopore, PacBio and Ion Torrent.
 
 ## Features
 - **GPU Acceleration**: Fast barcode matching using CUDA kernels
@@ -49,6 +49,55 @@ The code is hosted on GitHub at: [https://github.com/mmorri/cuda-demux](https://
    ```bash
    ls cuda-demux
    ```
+
+## Supported inputs
+
+| Source | Input | Mode | Output |
+| --- | --- | --- | --- |
+| Illumina | BCL or CBCL run folder with sample sheet | Default | FASTQ |
+| Oxford Nanopore | Basecalled FASTQ or FASTQ.gz | `--nanopore` | FASTQ |
+| Oxford Nanopore | Supported Kit 14 DNA POD5 and model | `--nanopore --model` | FASTQ |
+| [Oxford Nanopore Dorado](https://software-docs.nanoporetech.com/dorado/latest/barcoding/barcoding/) | BAM with `BC:Z` labels | `--split-bam nanopore` | BAM per barcode or alias |
+| [PacBio HiFi](https://pacbiofileformats.readthedocs.io/en/13.1/BAM.html#barcode-analysis) | BAM with `bc:B:S` index pairs | `--split-bam pacbio` | BAM per ordered pair |
+| [Ion Torrent](https://documents.thermofisher.com/TFS-Assets/LSG/manuals/MAN0017530_TorrentSuite5.8_UG.pdf#page=393) | BAM with `RG:Z` linked to `@RG ID` | `--split-bam iontorrent` | BAM per full read group |
+| Any platform | BAM with `RG:Z` linked to `@RG SM` | `--split-bam sample` | BAM per sample name |
+
+### Split an already assigned BAM
+
+This optional CPU mode reads existing metadata. It preserves the header, records,
+tags, and relative order within each group. It does not call bases, infer barcodes
+from sequences, convert to FASTQ, or generate BAM indexes. It works with
+unaligned BAMs and requires no input index. The compiled CLI still links the CUDA
+runtime. The standalone Python entry point runs without the CUDA build.
+
+```bash
+python3 -m venv .venv-bam
+.venv-bam/bin/python -m pip install pysam==0.23.3
+export CUDA_DEMUX_PYTHON="$PWD/.venv-bam/bin/python"
+
+build/cuda-demux --split-bam pacbio --input assigned.bam --output by-pair
+# Standalone equivalent for a CPU-only system
+"$CUDA_DEMUX_PYTHON" -I src/split_bam.py pacbio assigned.bam by-pair-cpu
+```
+
+Use a new output directory on a filesystem that supports hard links. Each group
+has a numbered, sanitized filename. `groups.tsv` maps the original label to its
+record count and filename. Missing assignments go to `unclassified.bam` with an
+empty label in the table. Empty input, no usable assignments, invalid tag types
+and existing output directories are errors. The splitter opens one writer per
+group, so the number of groups must fit the process's open-file limit.
+
+- For Dorado, the label `unclassified` also goes to the unclassified file.
+- For PacBio, indices are zero-based. The pair `0-4` stays distinct from `4-0`.
+  Use one barcode numbering scheme per input file.
+- Ion Torrent mode keeps the run ID in each group. A run with only one read
+  group produces one assigned file. Sample mode combines read groups with
+  identical sample names. Unresolved read groups are unclassified.
+
+To add another vendor's preassigned BAM format, implement its metadata lookup
+in `classifier()` in `src/split_bam.py`, expose the mode in `src/main.cpp` and
+add synthetic header and tag fixtures to `tests/test_split_bam.py`. Validate
+vendor exports separately before claiming support for a new raw format.
 
 ## Nanopore sequencing on NVIDIA Jetson Orin
 

@@ -1,17 +1,21 @@
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 #include "bcl_parser.h"
 #include "demux.h"
 #include "fastq_writer.h"
 #include "nanopore.h"
+#include "split_bam.h"
 
 namespace {
 
@@ -21,6 +25,9 @@ void print_usage() {
                  "  [--barcode-mismatches N]         mismatches allowed per index (0-4, default 1)\n"
                  "  [--batch-size N] [--gpu-mem-fraction F] [--device N]\n"
                  "  [--verbose]\n"
+                 "       cuda-demux --split-bam <nanopore|pacbio|iontorrent|sample>\n"
+                 "                  --input <BAM> --output <NEW_DIRECTORY>\n"
+                 "  --split-bam        group existing BAM assignments (requires Python with pysam)\n"
                  "       cuda-demux --nanopore --input <POD5, FASTQ[.gz] or DIRECTORY> --barcodes <FASTA>\n"
                  "                  --output <DIRECTORY> [--barcode-edits N] [--device N] [--batch-size N]\n"
                  "                  [--model HAC_MODEL.zip] [--call-batch N] [--calibrated-quality] [--strict]\n"
@@ -56,7 +63,8 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
 int main(int argc, char* argv[]) {
     try {
         std::string input_folder;
-        std::string samplesheet;
+        std::string samplesheet, bam_mode;
+        int bam_options = 0;
         std::string barcodes, opt_edits, model, opt_call_batch;
         bool nanopore = false, calibrated_quality = false, strict = false;
         std::string output_folder;
@@ -70,7 +78,8 @@ int main(int argc, char* argv[]) {
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             const bool has_value = (i + 1 < argc);
-            if (arg == "--input" && has_value) { input_folder = argv[++i]; }
+            if (arg == "--split-bam" && has_value) { bam_mode = argv[++i]; ++bam_options; }
+            else if (arg == "--input" && has_value) { input_folder = argv[++i]; }
             else if (arg == "--nanopore") { nanopore = true; }
             else if (arg == "--model" && has_value) { model = argv[++i]; }
             else if (arg == "--call-batch" && has_value) { opt_call_batch = argv[++i]; }
@@ -94,6 +103,19 @@ int main(int argc, char* argv[]) {
                 print_usage();
                 return 1;
             }
+        }
+        if (bam_options) {
+            // This mode consumes exactly three pairs of arguments, in any order.
+            if (argc != 7 || bam_options != 1 || input_folder.empty() || output_folder.empty() ||
+                (bam_mode != "nanopore" && bam_mode != "pacbio" &&
+                 bam_mode != "iontorrent" && bam_mode != "sample"))
+                throw std::runtime_error("Use --split-bam nanopore|pacbio|iontorrent|sample "
+                                         "with only --input and --output");
+            const char* python = std::getenv("CUDA_DEMUX_PYTHON");
+            if (!python || !*python) python = "python3";
+            execlp(python, python, "-I", "-c", split_bam_script, bam_mode.c_str(),
+                   input_folder.c_str(), output_folder.c_str(), static_cast<char*>(nullptr));
+            throw std::runtime_error("Starting BAM helper: " + std::string(std::strerror(errno)));
         }
         if (nanopore && (!samplesheet.empty() || !opt_mismatches.empty() || !opt_mem_fraction.empty()))
             throw std::runtime_error("--samplesheet, --barcode-mismatches and --gpu-mem-fraction apply to Illumina input");
