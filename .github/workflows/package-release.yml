@@ -129,13 +129,19 @@ jobs:
             "${RPMTOP}/SOURCES/cuda-demux-${VERSION}.tar.gz" \
             "cuda-demux-${VERSION}"
 
+          # Manual rebuilds of earlier tags keep the license in that checkout.
+          RPM_LICENSE=MIT
+          if grep -qFx "SPDX-License-Identifier: LicenseRef-MITNC-1.0" LICENSE; then
+            RPM_LICENSE=LicenseRef-MITNC-1.0
+          fi
+
           # Same printf-list trick for the spec file.
           printf '%s\n' \
             "Name:           cuda-demux" \
             "Version:        ${VERSION}" \
             "Release:        1%{?dist}" \
             "Summary:        GPU-accelerated Illumina BCL/CBCL demultiplexer" \
-            "License:        MIT" \
+            "License:        ${RPM_LICENSE}" \
             "URL:            https://github.com/mmorri/cuda-demux" \
             "Source0:        cuda-demux-${VERSION}.tar.gz" \
             "BuildArch:      x86_64" \

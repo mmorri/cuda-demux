@@ -121,4 +121,4 @@ cuda-demux-metal \
 
 ## License
 
-MIT License - Same as CUDA version
+[MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE).
