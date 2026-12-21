@@ -2,16 +2,19 @@ name: Build and Test
 
 on:
   push:
-    branches: [ main ]
+    branches: ['**']
+    tags: ['v*']
   pull_request:
-    branches: [ main ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
     name: Build and Test
     runs-on: ubuntu-latest
     container:
-      image: nvidia/cuda:11.8.0-devel-ubuntu22.04
+      image: nvidia/cuda:11.8.0-devel-ubuntu22.04@sha256:94fd755736cb58979173d491504f0b573247b1745250249415b07fefc738e41f
 
     steps:
     - name: Checkout code
@@ -31,32 +34,27 @@ jobs:
           python3-pip
         python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu'
 
+    - name: Check packaging with simulated builders
+      run: bash tests/test_packaging.sh
+
     - name: Configure CMake
       run: |
-        mkdir -p build
-        cd build
-        cmake .. -DCMAKE_BUILD_TYPE=Release \
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
           -DENABLE_FETCH_TINYXML2=ON \
           -DENABLE_FETCH_LIBDEFLATE=ON
 
     - name: Build
-      run: |
-        cd build
-        make -j$(nproc)
+      run: cmake --build build --parallel "$(nproc)"
 
-    - name: Run unit tests
+    - name: Run unit tests and verify binary
       run: |
-        cd build
-        ctest --output-on-failure
-
-    - name: Verify binary
-      run: |
-        ls -lh build/cuda-demux
+        python3 -c 'import numpy, torch'
+        ctest --test-dir build --output-on-failure --no-tests=error
         file build/cuda-demux
-        ldd build/cuda-demux || true
-        # libdeflate is linked statically, so it must not appear here.
-        ! ldd build/cuda-demux | grep -q libdeflate
-
-    - name: Run basic test
-      run: |
-        build/cuda-demux --help || true
+        deps=$(ldd build/cuda-demux)
+        echo "$deps"
+        if echo "$deps" | grep -E 'not found|libdeflate'; then
+          echo "Missing dependency or unexpected shared libdeflate" >&2
+          exit 1
+        fi
+        build/cuda-demux --help

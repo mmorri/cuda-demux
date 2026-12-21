@@ -44,7 +44,7 @@ if(ENABLE_FETCH_LIBDEFLATE)
   FetchContent_Declare(
     libdeflate
     GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
-    GIT_TAG v1.23
+    GIT_TAG 78051988f96dc8d8916310d8b24021f01bd9e102 # v1.23
   )
   FetchContent_MakeAvailable(libdeflate)
   set(LIBDEFLATE_TARGET libdeflate::libdeflate_static)
@@ -89,7 +89,7 @@ if(NOT TINYXML2_TARGET)
     FetchContent_Declare(
       tinyxml2
       GIT_REPOSITORY https://github.com/leethomason/tinyxml2.git
-      GIT_TAG 9.0.0
+      GIT_TAG 1dee28e51f9175a31955b9791c74c430fe13dc82 # 9.0.0
     )
     FetchContent_MakeAvailable(tinyxml2)
     set(TINYXML2_TARGET tinyxml2)
