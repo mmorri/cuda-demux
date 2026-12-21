@@ -36,7 +36,7 @@ makepkg --printsrcinfo > .SRCINFO
 4. **Submit to AUR:**
 ```bash
 git add PKGBUILD .SRCINFO
-git commit -m "Initial submission of cuda-demux 1.0.0"
+git commit -m "Initial submission of cuda-demux 1.2.1"
 git push
 ```
 
@@ -66,18 +66,18 @@ git push
 sudo apt install devscripts dh-make lintian
 
 # Create source package
-cd cuda-demux-1.0.0/
+cd cuda-demux-1.2.1/
 dpkg-buildpackage -S -sa
 
 # Check package quality
-lintian ../cuda-demux_1.0.0-1_amd64.changes
+lintian ../cuda-demux_1.2.1-1_source.changes
 ```
 
 3. **Submit to mentors.debian.net:**
    - Create account at https://mentors.debian.net/
    - Upload package using dput:
 ```bash
-dput mentors ../cuda-demux_1.0.0-1_amd64.changes
+dput mentors ../cuda-demux_1.2.1-1_source.changes
 ```
 
 4. **Request sponsorship:**
@@ -102,13 +102,13 @@ dput mentors ../cuda-demux_1.0.0-1_amd64.changes
 3. **Build and upload:**
 ```bash
 # Update changelog for Ubuntu
-dch -D focal -v 1.0.0-1ubuntu1 "Initial Ubuntu release"
+dch -D focal -v 1.2.1-1ubuntu1 "Initial Ubuntu release"
 
 # Build source package
 debuild -S -sa
 
 # Sign and upload to PPA
-dput ppa:yourusername/cuda-demux ../cuda-demux_1.0.0-1ubuntu1_source.changes
+dput ppa:yourusername/cuda-demux ../cuda-demux_1.2.1-1ubuntu1_source.changes
 ```
 
 4. **Users can install from PPA:**
@@ -134,7 +134,7 @@ sudo apt install cuda-demux
 rpmbuild -bs packaging/rpm/cuda-demux.spec
 
 # Upload SRPM to fedorapeople.org
-scp ~/rpmbuild/SRPMS/cuda-demux-1.0.0-1.src.rpm \
+scp ~/rpmbuild/SRPMS/cuda-demux-1.2.1-1.src.rpm \
     yourusername@fedorapeople.org:~/public_html/
 ```
 
@@ -204,42 +204,17 @@ sudo dnf install cuda-demux
 
 ---
 
-## 📝 Package Metadata Updates
+## Package metadata
 
-When submitting, update these fields in the package files:
+Use the maintainer's contact information in the distribution recipes.
+For a new stable release, update the standalone PKGBUILD and RPM spec to the
+published tag and check their license metadata against that tag's LICENSE.
+Keep previous Debian changelog entries as history. The local wrapper generates
+the version for each build from Git.
 
-1. **Maintainer Information:**
-   - Replace "Your Name <your.email@example.com>" with actual details
-
-2. **Version Tags:**
-   - Create Git tags for releases: `git tag v1.0.0`
-   - Update version in all package files
-
-3. **Checksums (Arch only):**
-   - Generate: `makepkg -g`
-   - Update sha256sums in PKGBUILD
-
----
-
-## 🚀 Quick Start Commands
-
-### Build all packages locally:
-```bash
-cd packaging/
-./build-packages.sh all
-```
-
-### Test installations:
-```bash
-# Arch
-sudo pacman -U arch/*.pkg.tar.zst
-
-# Debian/Ubuntu
-sudo dpkg -i *.deb
-
-# Fedora/RHEL
-sudo rpm -ivh *.rpm
-```
+See the [packaging guide](README.md) for build, installation and verification
+instructions. Use the exact paths printed for the current build when testing
+packages.
 
 ---
 

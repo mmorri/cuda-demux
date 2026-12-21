@@ -14,9 +14,8 @@ override_dh_auto_configure:
 		-DENABLE_FETCH_TINYXML2=ON
 
 override_dh_auto_install:
-	dh_auto_install
 	install -Dm644 LICENSE debian/cuda-demux/usr/share/doc/cuda-demux/copyright
-	# Install the binary manually if not done by cmake
+	install -Dm644 README.md debian/cuda-demux/usr/share/doc/cuda-demux/README.md
 	install -Dm755 obj-*/cuda-demux debian/cuda-demux/usr/bin/cuda-demux
 
 override_dh_strip:

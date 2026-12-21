@@ -1,131 +1,100 @@
-#!/bin/bash
-# Build script for creating distribution packages
-
-set -e
-
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-PROJECT_ROOT="$( cd "$SCRIPT_DIR/.." && pwd )"
-VERSION="1.0.0"
-
-echo "Building cuda-demux packages version $VERSION"
-
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
-
-# Function to print colored output
-print_status() {
-    echo -e "${GREEN}[*]${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}[!]${NC} $1"
-}
-
-print_warning() {
-    echo -e "${YELLOW}[!]${NC} $1"
-}
-
-# Build AUR package
-build_aur() {
-    print_status "Building AUR package..."
-    cd "$SCRIPT_DIR/arch"
-
-    # Update version in PKGBUILD
-    sed -i "s/pkgver=.*/pkgver=$VERSION/" PKGBUILD
-
-    # Create source tarball
-    cd "$PROJECT_ROOT"
-    git archive --format=tar.gz --prefix=cuda-demux-$VERSION/ HEAD > "$SCRIPT_DIR/arch/cuda-demux-$VERSION.tar.gz"
-
-    # Build package
-    cd "$SCRIPT_DIR/arch"
-    makepkg -sf --noconfirm || print_warning "AUR build failed - you may need to install dependencies"
-
-    print_status "AUR package built: $(ls *.pkg.tar.zst 2>/dev/null || echo 'Not found')"
-}
-
-# Build Debian package
-build_deb() {
-    print_status "Building Debian package..."
-
-    # Create temporary build directory
-    BUILD_DIR="/tmp/cuda-demux-$VERSION"
-    rm -rf "$BUILD_DIR"
-    cp -r "$PROJECT_ROOT" "$BUILD_DIR"
-
-    # Copy debian directory
-    cp -r "$SCRIPT_DIR/debian" "$BUILD_DIR/"
-
-    # Update changelog version
-    cd "$BUILD_DIR"
-    sed -i "s/cuda-demux (.*/cuda-demux ($VERSION-1) unstable; urgency=medium/" debian/changelog
-
-    # Build package
-    dpkg-buildpackage -us -uc -b || print_warning "DEB build failed - you may need to install build dependencies"
-
-    # Copy packages back
-    cp /tmp/cuda-demux*.deb "$SCRIPT_DIR/" 2>/dev/null || true
-
-    print_status "DEB package built: $(ls $SCRIPT_DIR/*.deb 2>/dev/null || echo 'Not found')"
-}
-
-# Build RPM package
-build_rpm() {
-    print_status "Building RPM package..."
-
-    # Setup RPM build tree
-    mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-
-    # Create source tarball
-    cd "$PROJECT_ROOT"
-    git archive --format=tar.gz --prefix=cuda-demux-$VERSION/ HEAD > ~/rpmbuild/SOURCES/cuda-demux-$VERSION.tar.gz
-
-    # Copy spec file
-    cp "$SCRIPT_DIR/rpm/cuda-demux.spec" ~/rpmbuild/SPECS/
-
-    # Update version in spec
-    sed -i "s/Version:.*/Version:        $VERSION/" ~/rpmbuild/SPECS/cuda-demux.spec
-
-    # This tarball comes from HEAD, not the historical release in Source0.
-    if git show HEAD:LICENSE | grep -Fx "SPDX-License-Identifier: LicenseRef-MITNC-1.0" >/dev/null; then
-        sed -i 's/^License:.*/License:        LicenseRef-MITNC-1.0/' ~/rpmbuild/SPECS/cuda-demux.spec
-    fi
-
-    # Build RPM
-    cd ~/rpmbuild
-    rpmbuild -ba SPECS/cuda-demux.spec || print_warning "RPM build failed - you may need to install build dependencies"
-
-    # Copy packages back
-    cp ~/rpmbuild/RPMS/x86_64/cuda-demux*.rpm "$SCRIPT_DIR/" 2>/dev/null || true
-    cp ~/rpmbuild/SRPMS/cuda-demux*.src.rpm "$SCRIPT_DIR/" 2>/dev/null || true
-
-    print_status "RPM package built: $(ls $SCRIPT_DIR/*.rpm 2>/dev/null || echo 'Not found')"
-}
-
-# Main script
-case "${1:-all}" in
-    arch|aur)
-        build_aur
-        ;;
-    deb|debian)
-        build_deb
-        ;;
-    rpm|redhat|fedora)
-        build_rpm
-        ;;
-    all)
-        build_aur
-        build_deb
-        build_rpm
-        ;;
-    *)
-        echo "Usage: $0 [arch|deb|rpm|all]"
-        exit 1
-        ;;
+#!/usr/bin/env bash
+# Build every requested format from the same committed source tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+format=${1:-all}
+case "$format" in
+    arch|aur|deb|debian|rpm|redhat|fedora|all) ;;
+    *) echo "Usage: $0 [arch|deb|rpm|all]" >&2; exit 2 ;;
 esac
 
-print_status "Package building complete!"
-print_status "Packages can be found in: $SCRIPT_DIR"
+commit=$(git rev-parse --verify HEAD)
+description=$(git describe --tags --long --abbrev=12 --match 'v[0-9]*' "$commit")
+if [[ ! $description =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?-([0-9]+)-(g[0-9a-f]+)$ ]]; then
+    echo "Expected a vX.Y.Z or vX.Y.Z-rc.N tag, got $description" >&2
+    exit 1
+fi
+version=${BASH_REMATCH[1]}${BASH_REMATCH[2]/-rc./~rc.}
+if [[ ${BASH_REMATCH[3]} != 0 ]]; then
+    version+="+git${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
+fi
+echo "Packaging $commit as $version (committed files only)"
+
+mkdir -p packaging/dist
+work=$(mktemp -d "$root/packaging/dist/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/out"
+archive="$work/cuda-demux-$version.tar.gz"
+git archive --format=tar.gz --prefix="cuda-demux-$version/" "$commit" > "$archive"
+tar -xzf "$archive" -C "$work"
+src="$work/cuda-demux-$version"
+license=MIT
+if grep -Fxq 'SPDX-License-Identifier: LicenseRef-MITNC-1.0' "$src/LICENSE"; then
+    license=LicenseRef-MITNC-1.0
+fi
+
+# Only collect regular, nonempty files from this invocation.
+collect() {
+    local file
+    for file in "$@"; do
+        if [[ ! -f $file || ! -s $file || -L $file ]]; then
+            echo "Missing or invalid package: $file" >&2
+            exit 1
+        fi
+        cp -- "$file" "$work/out/"
+    done
+}
+
+build_arch() (
+    mkdir "$work/arch"
+    cd "$work/arch"
+    # makepkg disallows ~ in pkgver. The archive still uses the original prefix.
+    arch_version=${version/\~rc./rc}
+    digest=$(sha256sum < "$archive")
+    sed -e "s/^pkgver=.*/pkgver=$arch_version/" \
+        -e "/^case .*pkgver/,/^esac/c license=('$license')" \
+        -e "s|^source=.*|source=('${archive##*/}')|" \
+        -e "s/^sha256sums=.*/sha256sums=('${digest%% *}')/" \
+        -e "s/^_srcdir=.*/_srcdir=cuda-demux-$version/" \
+        "$src/packaging/arch/PKGBUILD" > PKGBUILD
+    cp "$archive" .
+    PKGDEST="$PWD" SRCDEST="$PWD" makepkg -sf --noconfirm
+    collect "cuda-demux-$arch_version-"*.pkg.tar*
+)
+
+build_deb() (
+    cd "$src"
+    cp -r packaging/debian debian
+    {
+        printf 'cuda-demux (%s-1) unstable; urgency=medium\n\n' "$version"
+        printf '  * Local build of commit %s.\n\n' "$commit"
+        printf ' -- CUDA-Demux Team <noreply@github.com>  %s\n\n' "$(date -Ru)"
+        cat packaging/debian/changelog
+    } > debian/changelog
+    dpkg-buildpackage -us -uc -b
+    collect "$work/cuda-demux_${version}-1_"*.deb
+)
+
+build_rpm() (
+    top="$work/rpmbuild"
+    mkdir -p "$top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+    cp "$archive" "$top/SOURCES/"
+    sed -e "s/^Version:.*/Version:        $version/" \
+        -e "s/^License:.*/License:        $license/" \
+        "$src/packaging/rpm/cuda-demux.spec" > "$top/SPECS/cuda-demux.spec"
+    rpmbuild --define "_topdir $top" -ba "$top/SPECS/cuda-demux.spec"
+    collect "$top/RPMS/"*/"cuda-demux-$version-"*.rpm \
+            "$top/SRPMS/cuda-demux-$version-"*.src.rpm
+)
+
+case "$format" in
+    arch|aur) build_arch ;;
+    deb|debian) build_deb ;;
+    rpm|redhat|fedora) build_rpm ;;
+    all) build_arch; build_deb; build_rpm ;;
+esac
+
+output="$root/packaging/dist/$version-${work##*.}"
+mv -T "$work/out" "$output"
+echo "Packages built in $output"

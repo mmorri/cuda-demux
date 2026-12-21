@@ -1,78 +1,46 @@
-# CUDA-Demux Package Installation
+# Building CUDA-Demux packages
 
-This directory contains packaging configurations for various Linux distributions.
-
-## Prerequisites
-
-All packages require:
-- NVIDIA GPU with compute capability 5.2 or higher
-- CUDA Toolkit 11.0 or later
-- zlib development libraries
-
-## Package Types
-
-### Arch Linux (AUR)
-
-Build and install from the `arch/` directory:
+Run the wrapper from the repository root on a machine with the matching
+distribution's build tools. It uses the source and packaging recipes committed
+at HEAD. Commit any changes you want to include before running it.
 
 ```bash
-cd arch/
-makepkg -si
+./packaging/build-packages.sh deb   # dpkg-buildpackage and debhelper
+./packaging/build-packages.sh rpm   # rpmbuild
+./packaging/build-packages.sh arch  # makepkg
 ```
 
-Or install from AUR (when published):
-```bash
-yay -S cuda-demux
-```
+Use `all` only on a host with all three toolchains. A successful run prints a
+new directory under `packaging/dist/`. Use the exact binary package path from
+that directory with `apt install`, `dnf install`, or `pacman -U`. The RPM build
+also produces a source RPM. A failed run exits with an error and publishes no
+output directory, even if an earlier format succeeded.
 
-### Debian/Ubuntu (.deb)
+## Version and license
 
-Install the .deb package:
+The wrapper needs a reachable Git tag. Fetch the tag history if the clone is
+shallow. A tag such as `v1.2.1` produces version `1.2.1`. Later commits add a
+suffix such as `+git3.g0123456789ab` to identify the source revision. Release
+candidates use tags such as `v1.3.0-rc.1`, packaged as `1.3.0~rc.1` on Debian
+and RPM or `1.3.0rc1` on Arch.
 
-```bash
-sudo apt install ./cuda-demux_1.0.0-1_amd64.deb
-```
+The standalone Arch and RPM recipes target the tagged v1.2.1 release. The
+wrapper generates local metadata from the selected commit, including its
+license. The original MIT releases through v1.2.1 retain their license.
+Newer sources with the MITNC-1.0 identifier use `LicenseRef-MITNC-1.0`.
+Debian installs the license under `/usr/share/doc/cuda-demux/copyright`.
+Arch and RPM install it under `/usr/share/licenses/cuda-demux/`.
 
-Or build from source:
-```bash
-cd ..
-dpkg-buildpackage -us -uc -b
-sudo dpkg -i ../cuda-demux_*.deb
-```
+## Release checks
 
-### Fedora/RHEL/CentOS (.rpm)
+The build workflow runs on branch pushes, pull requests and `v*` tags. The
+release workflow validates the tag, tests the stripped build, and verifies
+the package versions before uploading the named Debian and RPM files and
+`checksums.sha256`. To verify downloaded assets, put all three files in one
+directory and run `sha256sum -c checksums.sha256`.
 
-Install the RPM package:
-
-```bash
-sudo dnf install ./cuda-demux-1.0.0-1.x86_64.rpm
-```
-
-Or with yum:
-```bash
-sudo yum install ./cuda-demux-1.0.0-1.x86_64.rpm
-```
-
-## Building Packages
-
-Use the provided build script to create packages:
-
-```bash
-# Build all packages
-./build-packages.sh all
-
-# Build specific package type
-./build-packages.sh arch   # For Arch Linux
-./build-packages.sh deb    # For Debian/Ubuntu
-./build-packages.sh rpm    # For Fedora/RHEL
-```
-
-## Package Contents
-
-All packages install:
-- `/usr/bin/cuda-demux` - Main executable
-- `/usr/share/doc/cuda-demux/README.md` - Documentation
-- `/usr/share/licenses/cuda-demux/LICENSE` - License file
+Run `bash tests/test_packaging.sh` to check the wrapper with simulated builders
+without installing a distribution toolchain.
 
 ## Dependencies
 
